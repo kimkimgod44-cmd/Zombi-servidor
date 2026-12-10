@@ -29,7 +29,8 @@ const MOUNTS = [
   ['/vendor/three-examples/', path.join(__dirname, 'node_modules', 'three', 'examples', 'jsm')],
 ];
 
-const server = http.createServer((req, res) => {
+const server = http.createServer(async (req, res) => {
+  if (await require('./accounts').handle(req, res)) return;
   let rel;
   try {
     rel = decodeURIComponent((req.url || '/').split('?')[0]);
@@ -626,6 +627,7 @@ setInterval(() => {
 }, 25000);
 
 const HOST = process.env.HOST || '127.0.0.1';
+require('./accounts').init().catch((e) => console.error('[cuentas] init', e.message));
 server.listen(PORT, HOST, () => {
   console.log('CLONE XIT server on http://' + HOST + ':' + PORT);
 });
