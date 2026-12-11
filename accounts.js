@@ -32,6 +32,8 @@ async function init() {
     tag TEXT NOT NULL, leader TEXT NOT NULL, created BIGINT NOT NULL)`);
   await pool.query(`CREATE TABLE IF NOT EXISTS clan_members (name_lc TEXT PRIMARY KEY,
     clan_id INT NOT NULL REFERENCES clans(id) ON DELETE CASCADE, joined BIGINT NOT NULL)`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS friends (from_lc TEXT NOT NULL, to_lc TEXT NOT NULL,
+    status TEXT NOT NULL, created BIGINT NOT NULL, PRIMARY KEY (from_lc, to_lc))`);
   console.log('[cuentas] base de datos lista');
 }
 
@@ -49,6 +51,12 @@ async function clanView(id, me) {
   const roster = await pool.query(`SELECT u.name AS n, u.kills FROM clan_members m JOIN users u ON u.name_lc=m.name_lc
     WHERE m.clan_id=$1 ORDER BY u.kills DESC LIMIT 50`, [id]);
   return { id: r.id, name: r.name, tag: r.tag, leader: r.leader, members: r.members, kills: r.kills, roster: roster.rows, me: me.name === r.leader };
+}
+async function relation(a, b) {
+  const q = await pool.query(`SELECT from_lc, status FROM friends WHERE (from_lc=$1 AND to_lc=$2) OR (from_lc=$2 AND to_lc=$1)`, [a, b]);
+  if (!q.rows.length) return 'none';
+  if (q.rows[0].status === 'accepted') return 'friends';
+  return q.rows[0].from_lc === a ? 'sent' : 'received';
 }
 function publicUser(r) {
   return { uid: String(r.uid || 0).padStart(8, '0'), n: r.name, kills: r.kills, pts: r.pts, rounds: r.rounds, games: r.games, best: r.best, bw: r.bw, verified: OWNERS.includes(r.name_lc) };
@@ -168,6 +176,59 @@ async function handle(req, res) {
         if (!left.rows.length) await pool.query('DELETE FROM clans WHERE id=$1', [cur]);
         else await pool.query('UPDATE clans SET leader=$2 WHERE id=$1 AND leader=$3', [cur, left.rows[0].name, me.name]);
         send(res, 200, { ok: true, clan: null }); return true;
+      }
+      send(res, 404, { err: 'Ruta no encontrada.' }); return true;
+    }
+    if (url.pathname === '/api/player' && req.method === 'POST') {
+      const b = await readBody(req);
+      const t = Math.floor(Number(String(b.uid || '').replace(/\D/g, '')) || 0);
+      const q = await pool.query('SELECT * FROM users WHERE uid=$1', [t]);
+      if (!q.rows.length) { send(res, 404, { err: 'Jugador no encontrado.' }); return true; }
+      const r = q.rows[0];
+      const me = await userByToken(String(b.token || ''));
+      const c = await pool.query(`SELECT c.name, c.tag FROM clan_members m JOIN clans c ON c.id=m.clan_id WHERE m.name_lc=$1`, [r.name_lc]);
+      let rel = 'none';
+      if (me && me.name_lc === r.name_lc) rel = 'self';
+      else if (me) rel = await relation(me.name_lc, r.name_lc);
+      send(res, 200, { player: { ...publicUser(r), clan: c.rows[0] ? c.rows[0].tag + ' ' + c.rows[0].name : null }, rel }); return true;
+    }
+    if (url.pathname.startsWith('/api/friend')) {
+      const b = await readBody(req);
+      const me = await userByToken(String(b.token || ''));
+      if (!me) { send(res, 401, { err: 'Sesión caducada: vuelve a iniciar sesión.' }); return true; }
+      if (url.pathname === '/api/friends') {
+        const f = await pool.query(`SELECT u.* FROM friends f JOIN users u ON u.name_lc = CASE WHEN f.from_lc=$1 THEN f.to_lc ELSE f.from_lc END
+          WHERE f.status='accepted' AND (f.from_lc=$1 OR f.to_lc=$1) ORDER BY u.name ASC`, [me.name_lc]);
+        const inc = await pool.query(`SELECT u.* FROM friends f JOIN users u ON u.name_lc=f.from_lc WHERE f.to_lc=$1 AND f.status='pending' ORDER BY f.created DESC`, [me.name_lc]);
+        const out = await pool.query(`SELECT u.* FROM friends f JOIN users u ON u.name_lc=f.to_lc WHERE f.from_lc=$1 AND f.status='pending' ORDER BY f.created DESC`, [me.name_lc]);
+        send(res, 200, { friends: f.rows.map(publicUser), incoming: inc.rows.map(publicUser), outgoing: out.rows.map(publicUser) }); return true;
+      }
+      const t = Math.floor(Number(String(b.uid || '').replace(/\D/g, '')) || 0);
+      const tq = await pool.query('SELECT * FROM users WHERE uid=$1', [t]);
+      if (!tq.rows.length) { send(res, 404, { err: 'Jugador no encontrado.' }); return true; }
+      const to = tq.rows[0];
+      if (to.name_lc === me.name_lc) { send(res, 400, { err: 'No puedes agregarte a ti mismo.' }); return true; }
+      if (url.pathname === '/api/friend/request') {
+        const rel = await relation(me.name_lc, to.name_lc);
+        if (rel === 'friends') { send(res, 409, { err: 'Ya son amigos.' }); return true; }
+        if (rel === 'sent') { send(res, 409, { err: 'Ya enviaste una solicitud a este jugador.' }); return true; }
+        if (rel === 'received') {
+          await pool.query(`UPDATE friends SET status='accepted' WHERE from_lc=$1 AND to_lc=$2`, [to.name_lc, me.name_lc]);
+          send(res, 200, { ok: true, rel: 'friends' }); return true;
+        }
+        await pool.query(`INSERT INTO friends (from_lc, to_lc, status, created) VALUES ($1,$2,'pending',$3)`, [me.name_lc, to.name_lc, Date.now()]);
+        send(res, 200, { ok: true, rel: 'sent' }); return true;
+      }
+      if (url.pathname === '/api/friend/respond') {
+        const r = await pool.query(`SELECT 1 FROM friends WHERE from_lc=$1 AND to_lc=$2 AND status='pending'`, [to.name_lc, me.name_lc]);
+        if (!r.rows.length) { send(res, 404, { err: 'Esa solicitud ya no existe.' }); return true; }
+        if (b.accept) await pool.query(`UPDATE friends SET status='accepted' WHERE from_lc=$1 AND to_lc=$2`, [to.name_lc, me.name_lc]);
+        else await pool.query(`DELETE FROM friends WHERE from_lc=$1 AND to_lc=$2`, [to.name_lc, me.name_lc]);
+        send(res, 200, { ok: true, rel: b.accept ? 'friends' : 'none' }); return true;
+      }
+      if (url.pathname === '/api/friend/remove') {
+        await pool.query(`DELETE FROM friends WHERE (from_lc=$1 AND to_lc=$2) OR (from_lc=$2 AND to_lc=$1)`, [me.name_lc, to.name_lc]);
+        send(res, 200, { ok: true, rel: 'none' }); return true;
       }
       send(res, 404, { err: 'Ruta no encontrada.' }); return true;
     }
