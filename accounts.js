@@ -43,6 +43,7 @@ async function init() {
   await require('./saves').initSaves(pool);
   await require('./recover').initRecover(pool);
   await require('./rewards').init(pool, OWNERS);
+  await require('./events').init(pool, OWNERS);
   console.log('[cuentas] base de datos lista');
 }
 
@@ -94,6 +95,7 @@ async function handle(req, res) {
   if (!pool) { send(res, 503, { err: 'El servidor no tiene base de datos configurada.' }); return true; }
   try {
     if (url.pathname.startsWith('/api/admin/') && await require('./admin').route(url, req, res, pool, { send, readBody, publicUser })) return true;
+    if ((url.pathname.startsWith('/api/events') || url.pathname.startsWith('/api/rewards/')) && await require('./events').route(url, req, res, pool, { send, readBody })) return true;
     if ((url.pathname.startsWith('/api/rewards/') || url.pathname === '/api/wallet' || url.pathname === '/api/wallet/seen') && await require('./rewards').route(url, req, res, pool, { send, readBody })) return true;
     if (['/api/email/set', '/api/recover/request', '/api/recover/confirm'].includes(url.pathname) && await require('./recover').route(url, req, res, pool, { send, readBody, publicUser })) return true;
     if ((url.pathname === '/api/save' || url.pathname === '/api/load') && await require('./saves').route(url, req, res, pool, { send, readBody, publicUser })) return true;
@@ -123,6 +125,8 @@ async function handle(req, res) {
         : await pool.query('SELECT * FROM users WHERE name_lc=$1', [key]);
       const r = q.rows[0];
       if (!r || hashPw(pw, r.salt) !== r.hash) { send(res, 401, { err: 'Usuario o contraseña incorrectos.' }); return true; }
+      const bi = require('./events').banInfo(r);
+      if (bi) { send(res, 403, { err: 'Cuenta baneada.', ...bi }); return true; }
       const fresh = crypto.randomBytes(24).toString('hex');
       const t = await pool.query('UPDATE users SET token=COALESCE(token,$1) WHERE name_lc=$2 RETURNING token', [fresh, r.name_lc]);
       send(res, 200, { token: t.rows[0].token, user: publicUser(r) });

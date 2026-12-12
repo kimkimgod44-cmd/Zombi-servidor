@@ -42,12 +42,15 @@ async function targets(pool, b) {
   return null;
 }
 
+function wb_row(r) { return r && r.ban_until !== undefined ? r : {}; }
 async function route(url, req, res, pool, h) {
   if (url.pathname === '/api/wallet' || url.pathname === '/api/wallet/seen') {
     const wb = await h.readBody(req);
-    const w = await pool.query('SELECT name_lc, coins, gems, items, verified_grant, unseen_grants FROM users WHERE token=$1', [String(wb.token || '')]);
+    const w = await pool.query('SELECT name_lc, coins, gems, items, verified_grant, unseen_grants, ban_until, ban_reason FROM users WHERE token=$1', [String(wb.token || '')]);
     if (!w.rows.length) { h.send(res, 401, { err: 'Sesión no válida.' }); return true; }
     const r = w.rows[0];
+    const bi = require('./events').banInfo(wb_row(r));
+    if (bi) { h.send(res, 200, bi); return true; }
     if (url.pathname === '/api/wallet/seen') { await pool.query('UPDATE users SET unseen_grants=0 WHERE name_lc=$1', [r.name_lc]); h.send(res, 200, { ok: true }); return true; }
     h.send(res, 200, { coins: Number(r.coins) || 0, gems: Number(r.gems) || 0, items: JSON.parse(r.items || '[]'), verified: OWNERS.includes(r.name_lc) || !!r.verified_grant, unseen: Number(r.unseen_grants) || 0 });
     return true;
@@ -148,4 +151,4 @@ async function route(url, req, res, pool, h) {
   h.send(res, 404, { err: 'Ruta no encontrada.' }); return true;
 }
 
-module.exports = { init, route };
+module.exports = { init, route, targets };
