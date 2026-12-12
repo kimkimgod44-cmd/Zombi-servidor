@@ -10,8 +10,9 @@
   "author": "",
   "license": "ISC",
   "dependencies": {
+    "nodemailer": "^6.10.1",
+    "pg": "^8.13.0",
     "three": "^0.180.0",
-    "ws": "^8.23.2",
-    "pg": "^8.13.0"
+    "ws": "^8.23.2"
   }
 }

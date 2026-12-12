@@ -34,6 +34,9 @@ async function init() {
     clan_id INT NOT NULL REFERENCES clans(id) ON DELETE CASCADE, joined BIGINT NOT NULL)`);
   await pool.query(`CREATE TABLE IF NOT EXISTS friends (from_lc TEXT NOT NULL, to_lc TEXT NOT NULL,
     status TEXT NOT NULL, created BIGINT NOT NULL, PRIMARY KEY (from_lc, to_lc))`);
+  await require('./admin').initAdmin(pool);
+  await require('./saves').initSaves(pool);
+  await require('./recover').initRecover(pool);
   console.log('[cuentas] base de datos lista');
 }
 
@@ -84,9 +87,15 @@ async function handle(req, res) {
   if (url.pathname === '/api/ping') { send(res, 200, { ok: true }); return true; }
   if (!pool) { send(res, 503, { err: 'El servidor no tiene base de datos configurada.' }); return true; }
   try {
+    if (url.pathname.startsWith('/api/admin/') && await require('./admin').route(url, req, res, pool, { send, readBody, publicUser })) return true;
+    if (['/api/email/set', '/api/recover/request', '/api/recover/confirm'].includes(url.pathname) && await require('./recover').route(url, req, res, pool, { send, readBody, publicUser })) return true;
+    if ((url.pathname === '/api/save' || url.pathname === '/api/load') && await require('./saves').route(url, req, res, pool, { send, readBody, publicUser })) return true;
     if (url.pathname === '/api/register' && req.method === 'POST') {
       const b = await readBody(req);
       const name = String(b.name || '').trim(), pw = String(b.pw || '');
+      const email = String(b.email || '').trim().toLowerCase();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) { send(res, 400, { err: 'Introduce un correo válido.' }); return true; }
+      if ((await pool.query('SELECT 1 FROM users WHERE email=$1', [email])).rows.length) { send(res, 409, { err: 'Ese correo ya está registrado.' }); return true; }
       if (!NAME_RE.test(name)) { send(res, 400, { err: 'Usuario de 3 a 16 caracteres: letras, números, espacios, _ . -' }); return true; }
       if (OWNERS.includes(name.toLowerCase())) { send(res, 403, { err: 'Ese nombre está reservado.' }); return true; }
       if (pw.length < 4 || pw.length > 32) { send(res, 400, { err: 'La contraseña debe tener de 4 a 32 caracteres.' }); return true; }
@@ -95,6 +104,7 @@ async function handle(req, res) {
         'INSERT INTO users (name_lc, name, salt, hash, token, created, uid) VALUES ($1,$2,$3,$4,$5,$6,nextval(\'users_uid_seq\')) ON CONFLICT (name_lc) DO NOTHING RETURNING *',
         [key, name, salt, hashPw(pw, salt), token, Date.now()]);
       if (!q.rows.length) { send(res, 409, { err: 'Ese usuario ya existe.' }); return true; }
+      await pool.query('UPDATE users SET email=$1 WHERE name_lc=$2', [email, key]);
       send(res, 200, { token, user: publicUser(q.rows[0]) });
       return true;
     }
