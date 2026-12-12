@@ -156,7 +156,13 @@ async function handle(req, res) {
       const col = TOP_COLS[f] || 'kills';
       const q = await pool.query(`SELECT * FROM users ORDER BY ${col} DESC, name_lc ASC LIMIT 50`);
       // En el top de rango, las 10 primeras cuentas llevan su posición (10 = la más baja del top, 1 = la primera).
-      send(res, 200, { list: q.rows.map((r, i) => ({ ...publicUser(r), rp: (Number(r.kills) || 0) + 10 * (Number(r.bw) || 0) + 2 * (Number(r.hs) || 0), top: f === 'rank' && i < 10 ? i + 1 : 0 })) });
+      // Solo entran al top global las cuentas con más de 100 mil bajas; las 10 primeras elegibles reciben su posición.
+      let elegibles = 0;
+      send(res, 200, { list: q.rows.map(r => {
+        const apto = f === 'rank' && (Number(r.kills) || 0) >= 100000;
+        const top = apto && elegibles < 10 ? ++elegibles : 0;
+        return { ...publicUser(r), rp: (Number(r.kills) || 0) + 10 * (Number(r.bw) || 0) + 2 * (Number(r.hs) || 0), top };
+      }) });
       return true;
     }
     if (url.pathname.startsWith('/api/clan/')) {
