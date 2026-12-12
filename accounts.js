@@ -46,6 +46,7 @@ async function init() {
   await require('./events').init(pool, OWNERS);
   await require('./social').init(pool, OWNERS);
   await require('./warnings').init(pool, OWNERS);
+  await require('./features').init(pool, OWNERS);
   console.log('[cuentas] base de datos lista');
 }
 
@@ -144,6 +145,7 @@ async function handle(req, res) {
   if (!pool) { send(res, 503, { err: 'El servidor no tiene base de datos configurada.' }); return true; }
   try {
     if (url.pathname.startsWith('/api/admin/') && await require('./admin').route(url, req, res, pool, { send, readBody, publicUser })) return true;
+    if (['/api/season', '/api/rank/history', '/api/dm/send', '/api/dm/list', '/api/dm/threads', '/api/report', '/api/rewards/reports', '/api/rewards/report/close'].includes(url.pathname) && await require('./features').route(url, req, res, pool, { send, readBody })) return true;
     if (['/api/rewards/warnings', '/api/rewards/stats/edit', '/api/rewards/stats/edits'].includes(url.pathname) && await require('./warnings').route(url, req, res, pool, { send, readBody })) return true;
     if ((url.pathname === '/api/chat/send' || url.pathname === '/api/chat/list' || url.pathname === '/api/announcements' || url.pathname.startsWith('/api/rewards/message/')) && await require('./social').route(url, req, res, pool, { send, readBody })) return true;
     if ((url.pathname.startsWith('/api/events') || url.pathname.startsWith('/api/rewards/')) && await require('./events').route(url, req, res, pool, { send, readBody })) return true;
@@ -205,6 +207,7 @@ async function handle(req, res) {
         [String(b.token || ''), num(d.kills), num(d.pts), num(d.rounds), num(d.games), num(d.best), num(d.bw),
          num(d.hs), num(d.shots), num(d.hits), num(d.deaths), num(d.matches), num(d.boss), num(d.play)]);
       if (!q.rows.length) { send(res, 401, { err: 'Sesión caducada: vuelve a iniciar sesión.' }); return true; }
+      try { const nk = Number(q.rows[0].kills) || 0, dk = num(d.kills); if (dk > 0) await require('./features').onKills(pool, q.rows[0].name_lc, nk - dk, nk); } catch (e) { console.error('features', e.message); }
       send(res, 200, { ok: true, user: publicUser(q.rows[0]) });
       return true;
     }
