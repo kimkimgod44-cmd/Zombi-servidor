@@ -44,6 +44,7 @@ async function init() {
   await require('./recover').initRecover(pool);
   await require('./rewards').init(pool, OWNERS);
   await require('./events').init(pool, OWNERS);
+  await require('./rooms').init(pool);
   console.log('[cuentas] base de datos lista');
 }
 
@@ -99,6 +100,7 @@ async function handle(req, res) {
     if ((url.pathname.startsWith('/api/rewards/') || url.pathname === '/api/wallet' || url.pathname === '/api/wallet/seen') && await require('./rewards').route(url, req, res, pool, { send, readBody })) return true;
     if (['/api/email/set', '/api/recover/request', '/api/recover/confirm'].includes(url.pathname) && await require('./recover').route(url, req, res, pool, { send, readBody, publicUser })) return true;
     if ((url.pathname === '/api/save' || url.pathname === '/api/load') && await require('./saves').route(url, req, res, pool, { send, readBody, publicUser })) return true;
+    if (url.pathname.startsWith('/api/rooms') && await require('./rooms').route(url, req, res, pool, { send, readBody })) return true;
     if (url.pathname === '/api/register' && req.method === 'POST') {
       const b = await readBody(req);
       const name = String(b.name || '').trim(), pw = String(b.pw || '');
