@@ -8,8 +8,23 @@ let sender = null; // se puede cambiar en pruebas con _setSender
 
 function _setSender(fn) { sender = fn; }
 
+// Render bloquea el SMTP saliente (Gmail por nodemailer da "Connection timeout"),
+// así que el correo se envía por la API de Resend (HTTPS). Variables: RESEND_API_KEY y,
+// opcional, RESEND_FROM (remitente verificado). Sin RESEND_FROM se usa el remitente de prueba de Resend.
 async function sendMail(to, subject, text) {
   if (sender) return sender(to, subject, text);
+  const apiKey = process.env.RESEND_API_KEY;
+  if (apiKey) {
+    const r = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ from: process.env.RESEND_FROM || 'CLONE XIT <onboarding@resend.dev>', to: [to], subject, text }),
+      signal: AbortSignal.timeout(20000),
+    });
+    if (!r.ok) throw new Error('Resend ' + r.status + ': ' + (await r.text()).slice(0, 200));
+    return;
+  }
+  // Respaldo por Gmail (no funciona desde Render mientras bloquee SMTP).
   const user = process.env.GMAIL_USER, pass = process.env.GMAIL_APP_PASSWORD;
   if (!user || !pass) throw Object.assign(new Error('Correo no configurado'), { status: 503 });
   const t = nodemailer.createTransport({ service: 'gmail', auth: { user, pass } });
@@ -67,7 +82,7 @@ async function route(url, req, res, pool, h) {
     const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
     const now = Date.now();
     // Sin correo configurado no hay nada que enviar: se avisa de inmediato.
-    if (!sender && (!process.env.GMAIL_USER || !process.env.GMAIL_APP_PASSWORD))
+    if (!sender && !process.env.RESEND_API_KEY && (!process.env.GMAIL_USER || !process.env.GMAIL_APP_PASSWORD))
       return fail(503, 'Correo no configurado');
     await pool.query(`INSERT INTO recover_codes (email, code_hash, expires, attempts, created) VALUES ($1,$2,$3,0,$4)
       ON CONFLICT (email) DO UPDATE SET code_hash=EXCLUDED.code_hash, expires=EXCLUDED.expires, attempts=0, created=EXCLUDED.created`,
@@ -109,4 +124,4 @@ async function route(url, req, res, pool, h) {
 }
 
 module.exports = { initRecover, route, _setSender };
-  
+    
