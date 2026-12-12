@@ -86,12 +86,59 @@ function readBody(req) {
 function num(v) { const n = Math.floor(Number(v) || 0); return n < 0 ? 0 : Math.min(n, 1e9); }
 function hashPw(pw, salt) { return crypto.scryptSync(pw, salt, 32).toString('hex'); }
 
+// Salas públicas del modo multijugador. Viven en memoria: el anfitrión publica
+// su sala cada 30 s y, si deja de hacerlo, la sala caduca a los 90 s.
+const ROOM_TTL = 90 * 1000;
+const publicRooms = new Map(); // code -> { code, name, host, players, max, seen }
+function pruneRooms() {
+  const now = Date.now();
+  for (const [code, r] of publicRooms) if (now - r.seen > ROOM_TTL) publicRooms.delete(code);
+}
+async function handleRooms(url, req, res) {
+  const p = url.pathname;
+  if (p === '/api/rooms' && req.method === 'GET') {
+    pruneRooms();
+    const rooms = [...publicRooms.values()]
+      .sort((a, b) => b.seen - a.seen)
+      .slice(0, 50)
+      .map(({ code, name, host, players, max }) => ({ code, name, host, players, max }));
+    send(res, 200, { rooms });
+    return true;
+  }
+  if (p === '/api/rooms/publish' && req.method === 'POST') {
+    const b = await readBody(req);
+    const code = String(b.code || '').trim().toUpperCase();
+    if (!/^[A-Z0-9]{4,8}$/.test(code)) { send(res, 400, { err: 'Código de sala no válido.' }); return true; }
+    const max = Math.max(1, Math.min(8, Math.floor(Number(b.max)) || 8));
+    const players = Math.max(1, Math.min(max, Math.floor(Number(b.players)) || 1));
+    publicRooms.set(code, {
+      code,
+      name: String(b.name || '').trim().slice(0, 40) || 'Sala',
+      host: String(b.host || '').trim().slice(0, 16) || 'Jugador',
+      players,
+      max,
+      seen: Date.now(),
+    });
+    pruneRooms();
+    send(res, 200, { ok: true });
+    return true;
+  }
+  if (p === '/api/rooms/close' && req.method === 'POST') {
+    const b = await readBody(req);
+    publicRooms.delete(String(b.code || '').trim().toUpperCase());
+    send(res, 200, { ok: true });
+    return true;
+  }
+  return false;
+}
+
 // Devuelve true si la petición era de la API (y ya fue respondida).
 async function handle(req, res) {
   const url = new URL(req.url, 'http://x');
   if (!url.pathname.startsWith('/api/')) return false;
   if (req.method === 'OPTIONS') { send(res, 204, {}); return true; }
   if (url.pathname === '/api/ping') { send(res, 200, { ok: true }); return true; }
+  if (url.pathname.startsWith('/api/rooms') && await handleRooms(url, req, res)) return true;
   if (!pool) { send(res, 503, { err: 'El servidor no tiene base de datos configurada.' }); return true; }
   try {
     if (url.pathname.startsWith('/api/admin/') && await require('./admin').route(url, req, res, pool, { send, readBody, publicUser })) return true;
