@@ -66,21 +66,24 @@ async function route(url, req, res, pool, h) {
       return fail(429, 'Espera un minuto antes de pedir otro código.');
     const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
     const now = Date.now();
-    try {
-      await sendMail(email, '🔐 Restablecimiento de contraseña – CLONE XIT',
-        'Hola, superviviente:\n\n' +
-        'Hemos recibido una solicitud para restablecer la contraseña de tu cuenta de CLONE XIT.\n' +
-        'Para continuar con el proceso, utiliza el siguiente código de verificación:\n\n' +
-        '🔴 ' + code + '\n\n' +
-        'Este código es personal y temporal (vence en 15 minutos). No lo compartas con nadie.\n' +
-        'Si tú solicitaste este cambio, introduce el código en la pantalla de recuperación de CLONE XIT y sigue las instrucciones para crear una nueva contraseña.\n\n' +
-        '¿No solicitaste este cambio?\nIgnora este correo y tu contraseña actual seguirá siendo la misma.\n\n' +
-        'Gracias por formar parte de nuestra comunidad.\nCLONE XIT\nSobrevive. Lucha.\n\n' +
-        'Te envía este correo el creador. ⚙️🔐');
-    } catch (e) { return fail(e.status || 502, e.status ? e.message : 'No se pudo enviar el correo. Intenta más tarde.'); }
+    // Sin correo configurado no hay nada que enviar: se avisa de inmediato.
+    if (!sender && (!process.env.GMAIL_USER || !process.env.GMAIL_APP_PASSWORD))
+      return fail(503, 'Correo no configurado');
     await pool.query(`INSERT INTO recover_codes (email, code_hash, expires, attempts, created) VALUES ($1,$2,$3,0,$4)
       ON CONFLICT (email) DO UPDATE SET code_hash=EXCLUDED.code_hash, expires=EXCLUDED.expires, attempts=0, created=EXCLUDED.created`,
       [email, codeHash(email, code), now + CODE_TTL, now]);
+    // Se responde al instante y el correo sale en segundo plano: el juego ya no espera al servidor de Gmail.
+    sendMail(email, '🔐 Restablecimiento de contraseña – CLONE XIT',
+      'Hola, superviviente:\n\n' +
+      'Hemos recibido una solicitud para restablecer la contraseña de tu cuenta de CLONE XIT.\n' +
+      'Para continuar con el proceso, utiliza el siguiente código de verificación:\n\n' +
+      '🔴 ' + code + '\n\n' +
+      'Este código es personal y temporal (vence en 15 minutos). No lo compartas con nadie.\n' +
+      'Si tú solicitaste este cambio, introduce el código en la pantalla de recuperación de CLONE XIT y sigue las instrucciones para crear una nueva contraseña.\n\n' +
+      '¿No solicitaste este cambio?\nIgnora este correo y tu contraseña actual seguirá siendo la misma.\n\n' +
+      'Gracias por formar parte de nuestra comunidad.\nCLONE XIT\nSobrevive. Lucha.\n\n' +
+      'Te envía este correo el creador. ⚙️🔐')
+      .catch((e) => console.error('[recuperar] no se pudo enviar el correo:', e.message));
     h.send(res, 200, { ok: true, minutes: 15 }); return true;
   }
 
@@ -106,3 +109,4 @@ async function route(url, req, res, pool, h) {
 }
 
 module.exports = { initRecover, route, _setSender };
+  
