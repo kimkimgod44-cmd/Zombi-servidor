@@ -20,6 +20,10 @@ async function init() {
     created BIGINT NOT NULL)`);
   await pool.query('CREATE INDEX IF NOT EXISTS users_kills ON users (kills DESC)');
   await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS uid INT');
+  await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS hs INT NOT NULL DEFAULT 0, ADD COLUMN IF NOT EXISTS shots INT NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS hits INT NOT NULL DEFAULT 0, ADD COLUMN IF NOT EXISTS deaths INT NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS matches INT NOT NULL DEFAULT 0, ADD COLUMN IF NOT EXISTS boss INT NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS play BIGINT NOT NULL DEFAULT 0`);
   const hasUid = await pool.query('SELECT COUNT(*)::int AS n FROM users WHERE uid IS NOT NULL');
   if (hasUid.rows[0].n === 0) {
     // primera vez: el propietario recibe el 1 y las demás cuentas siguen por orden de creación
@@ -62,7 +66,7 @@ async function relation(a, b) {
   return q.rows[0].from_lc === a ? 'sent' : 'received';
 }
 function publicUser(r) {
-  return { uid: String(r.uid || 0).padStart(8, '0'), n: r.name, kills: r.kills, pts: r.pts, rounds: r.rounds, games: r.games, best: r.best, bw: r.bw, verified: OWNERS.includes(r.name_lc) };
+  return { uid: String(r.uid || 0).padStart(8, '0'), n: r.name, kills: r.kills, pts: r.pts, rounds: r.rounds, games: r.games, best: r.best, bw: r.bw, hs: r.hs || 0, shots: r.shots || 0, hits: r.hits || 0, deaths: r.deaths || 0, matches: r.matches || 0, boss: r.boss || 0, play: Number(r.play) || 0, verified: OWNERS.includes(r.name_lc) };
 }
 function send(res, code, obj) {
   res.writeHead(code, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*', 'Access-Control-Allow-Methods': 'GET,POST,OPTIONS' });
@@ -111,11 +115,13 @@ async function handle(req, res) {
     if (url.pathname === '/api/login' && req.method === 'POST') {
       const b = await readBody(req);
       const key = String(b.name || '').trim().toLowerCase(), pw = String(b.pw || '');
-      const q = await pool.query('SELECT * FROM users WHERE name_lc=$1', [key]);
+      const q = key.includes('@')
+        ? await pool.query('SELECT * FROM users WHERE email=$1', [key])
+        : await pool.query('SELECT * FROM users WHERE name_lc=$1', [key]);
       const r = q.rows[0];
       if (!r || hashPw(pw, r.salt) !== r.hash) { send(res, 401, { err: 'Usuario o contraseña incorrectos.' }); return true; }
       const fresh = crypto.randomBytes(24).toString('hex');
-      const t = await pool.query('UPDATE users SET token=COALESCE(token,$1) WHERE name_lc=$2 RETURNING token', [fresh, key]);
+      const t = await pool.query('UPDATE users SET token=COALESCE(token,$1) WHERE name_lc=$2 RETURNING token', [fresh, r.name_lc]);
       send(res, 200, { token: t.rows[0].token, user: publicUser(r) });
       return true;
     }
@@ -135,9 +141,11 @@ async function handle(req, res) {
       const b = await readBody(req), d = b.d || {};
       const q = await pool.query(
         `UPDATE users SET kills=kills+$2, pts=pts+$3, rounds=rounds+$4, games=games+$5,
-           best=GREATEST(best,$6), bw=GREATEST(bw,$7)
+           best=GREATEST(best,$6), bw=GREATEST(bw,$7),
+           hs=hs+$8, shots=shots+$9, hits=hits+$10, deaths=deaths+$11, matches=matches+$12, boss=boss+$13, play=play+$14
          WHERE token=$1 AND token IS NOT NULL RETURNING *`,
-        [String(b.token || ''), num(d.kills), num(d.pts), num(d.rounds), num(d.games), num(d.best), num(d.bw)]);
+        [String(b.token || ''), num(d.kills), num(d.pts), num(d.rounds), num(d.games), num(d.best), num(d.bw),
+         num(d.hs), num(d.shots), num(d.hits), num(d.deaths), num(d.matches), num(d.boss), num(d.play)]);
       if (!q.rows.length) { send(res, 401, { err: 'Sesión caducada: vuelve a iniciar sesión.' }); return true; }
       send(res, 200, { ok: true, user: publicUser(q.rows[0]) });
       return true;
