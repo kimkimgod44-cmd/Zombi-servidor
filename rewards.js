@@ -52,7 +52,19 @@ async function route(url, req, res, pool, h) {
     const bi = require('./events').banInfo(wb_row(r));
     if (bi) { h.send(res, 200, bi); return true; }
     if (url.pathname === '/api/wallet/seen') { await pool.query('UPDATE users SET unseen_grants=0 WHERE name_lc=$1', [r.name_lc]); h.send(res, 200, { ok: true }); return true; }
-    h.send(res, 200, { coins: Number(r.coins) || 0, gems: Number(r.gems) || 0, items: JSON.parse(r.items || '[]'), verified: OWNERS.includes(r.name_lc) || !!r.verified_grant, unseen: Number(r.unseen_grants) || 0 });
+    // Últimos premios de la cuenta (no deshechos) con el mensaje del administrador,
+    // para que el correo muestre qué llegó y por qué.
+    const gq = await pool.query(
+      `SELECT g.reason, g.created, d.coins, d.gems, d.items_added, d.verified_set
+         FROM grant_deltas d JOIN grants g ON g.id = d.grant_id
+        WHERE d.name_lc = $1 AND g.undone = FALSE
+        ORDER BY g.created DESC LIMIT 20`, [r.name_lc]);
+    const grants = gq.rows.map(x => ({
+      reason: x.reason, t: Number(x.created) || 0,
+      coins: Number(x.coins) || 0, gems: Number(x.gems) || 0,
+      items: JSON.parse(x.items_added || '[]'), verified: !!x.verified_set,
+    }));
+    h.send(res, 200, { coins: Number(r.coins) || 0, gems: Number(r.gems) || 0, items: JSON.parse(r.items || '[]'), verified: OWNERS.includes(r.name_lc) || !!r.verified_grant, unseen: Number(r.unseen_grants) || 0, grants });
     return true;
   }
   if (!url.pathname.startsWith('/api/rewards/')) return false;
@@ -152,3 +164,4 @@ async function route(url, req, res, pool, h) {
 }
 
 module.exports = { init, route, targets };
+  
