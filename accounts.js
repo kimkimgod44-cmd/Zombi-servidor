@@ -44,6 +44,7 @@ async function init() {
   await require('./recover').initRecover(pool);
   await require('./rewards').init(pool, OWNERS);
   await require('./events').init(pool, OWNERS);
+  await require('./social').init(pool, OWNERS);
   console.log('[cuentas] base de datos lista');
 }
 
@@ -142,6 +143,7 @@ async function handle(req, res) {
   if (!pool) { send(res, 503, { err: 'El servidor no tiene base de datos configurada.' }); return true; }
   try {
     if (url.pathname.startsWith('/api/admin/') && await require('./admin').route(url, req, res, pool, { send, readBody, publicUser })) return true;
+    if ((url.pathname === '/api/chat/send' || url.pathname === '/api/chat/list' || url.pathname === '/api/announcements' || url.pathname.startsWith('/api/rewards/message/')) && await require('./social').route(url, req, res, pool, { send, readBody })) return true;
     if ((url.pathname.startsWith('/api/events') || url.pathname.startsWith('/api/rewards/')) && await require('./events').route(url, req, res, pool, { send, readBody })) return true;
     if ((url.pathname.startsWith('/api/rewards/') || url.pathname === '/api/wallet' || url.pathname === '/api/wallet/seen') && await require('./rewards').route(url, req, res, pool, { send, readBody })) return true;
     if (['/api/email/set', '/api/recover/request', '/api/recover/confirm'].includes(url.pathname) && await require('./recover').route(url, req, res, pool, { send, readBody, publicUser })) return true;
@@ -287,47 +289,4 @@ async function handle(req, res) {
       const tq = await pool.query('SELECT * FROM users WHERE uid=$1', [t]);
       if (!tq.rows.length) { send(res, 404, { err: 'Jugador no encontrado.' }); return true; }
       const to = tq.rows[0];
-      if (to.name_lc === me.name_lc) { send(res, 400, { err: 'No puedes agregarte a ti mismo.' }); return true; }
-      if (url.pathname === '/api/friend/request') {
-        const rel = await relation(me.name_lc, to.name_lc);
-        if (rel === 'friends') { send(res, 409, { err: 'Ya son amigos.' }); return true; }
-        if (rel === 'sent') { send(res, 409, { err: 'Ya enviaste una solicitud a este jugador.' }); return true; }
-        if (rel === 'received') {
-          await pool.query(`UPDATE friends SET status='accepted' WHERE from_lc=$1 AND to_lc=$2`, [to.name_lc, me.name_lc]);
-          send(res, 200, { ok: true, rel: 'friends' }); return true;
-        }
-        await pool.query(`INSERT INTO friends (from_lc, to_lc, status, created) VALUES ($1,$2,'pending',$3)`, [me.name_lc, to.name_lc, Date.now()]);
-        send(res, 200, { ok: true, rel: 'sent' }); return true;
-      }
-      if (url.pathname === '/api/friend/respond') {
-        const r = await pool.query(`SELECT 1 FROM friends WHERE from_lc=$1 AND to_lc=$2 AND status='pending'`, [to.name_lc, me.name_lc]);
-        if (!r.rows.length) { send(res, 404, { err: 'Esa solicitud ya no existe.' }); return true; }
-        if (b.accept) await pool.query(`UPDATE friends SET status='accepted' WHERE from_lc=$1 AND to_lc=$2`, [to.name_lc, me.name_lc]);
-        else await pool.query(`DELETE FROM friends WHERE from_lc=$1 AND to_lc=$2`, [to.name_lc, me.name_lc]);
-        send(res, 200, { ok: true, rel: b.accept ? 'friends' : 'none' }); return true;
-      }
-      if (url.pathname === '/api/friend/remove') {
-        await pool.query(`DELETE FROM friends WHERE (from_lc=$1 AND to_lc=$2) OR (from_lc=$2 AND to_lc=$1)`, [me.name_lc, to.name_lc]);
-        send(res, 200, { ok: true, rel: 'none' }); return true;
-      }
-      send(res, 404, { err: 'Ruta no encontrada.' }); return true;
-    }
-    if (url.pathname === '/api/clans/top') {
-      const b = await readBody(req);
-      const by = b.f === 'members' ? 'members' : 'kills';
-      const q = await pool.query(`SELECT c.id, c.name, c.tag, COUNT(m.name_lc)::int AS members,
-          COALESCE(SUM(u.kills),0)::int AS kills
-        FROM clans c LEFT JOIN clan_members m ON m.clan_id=c.id LEFT JOIN users u ON u.name_lc=m.name_lc
-        GROUP BY c.id ORDER BY ${by} DESC, c.name ASC LIMIT 50`);
-      send(res, 200, { list: q.rows }); return true;
-    }
-    send(res, 404, { err: 'Ruta no encontrada.' });
-    return true;
-  } catch (e) {
-    console.error('[cuentas]', e.message);
-    send(res, 500, { err: 'Error del servidor. Inténtalo de nuevo.' });
-    return true;
-  }
-}
-
-module.exports = { init, handle };
+      if (to.name_l
