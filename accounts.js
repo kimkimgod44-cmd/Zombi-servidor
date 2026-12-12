@@ -42,6 +42,7 @@ async function init() {
   await require('./admin').initAdmin(pool);
   await require('./saves').initSaves(pool);
   await require('./recover').initRecover(pool);
+  await require('./rewards').init(pool, OWNERS);
   console.log('[cuentas] base de datos lista');
 }
 
@@ -67,7 +68,7 @@ async function relation(a, b) {
   return q.rows[0].from_lc === a ? 'sent' : 'received';
 }
 function publicUser(r) {
-  return { uid: String(r.uid || 0).padStart(8, '0'), n: r.name, kills: r.kills, pts: r.pts, rounds: r.rounds, games: r.games, best: r.best, bw: r.bw, hs: r.hs || 0, shots: r.shots || 0, hits: r.hits || 0, deaths: r.deaths || 0, matches: r.matches || 0, boss: r.boss || 0, play: Number(r.play) || 0, verified: OWNERS.includes(r.name_lc) };
+  return { uid: String(r.uid || 0).padStart(8, '0'), n: r.name, kills: r.kills, pts: r.pts, rounds: r.rounds, games: r.games, best: r.best, bw: r.bw, hs: r.hs || 0, shots: r.shots || 0, hits: r.hits || 0, deaths: r.deaths || 0, matches: r.matches || 0, boss: r.boss || 0, play: Number(r.play) || 0, verified: OWNERS.includes(r.name_lc) || !!r.verified_grant };
 }
 function send(res, code, obj) {
   res.writeHead(code, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*', 'Access-Control-Allow-Methods': 'GET,POST,OPTIONS' });
@@ -93,6 +94,7 @@ async function handle(req, res) {
   if (!pool) { send(res, 503, { err: 'El servidor no tiene base de datos configurada.' }); return true; }
   try {
     if (url.pathname.startsWith('/api/admin/') && await require('./admin').route(url, req, res, pool, { send, readBody, publicUser })) return true;
+    if ((url.pathname.startsWith('/api/rewards/') || url.pathname === '/api/wallet' || url.pathname === '/api/wallet/seen') && await require('./rewards').route(url, req, res, pool, { send, readBody })) return true;
     if (['/api/email/set', '/api/recover/request', '/api/recover/confirm'].includes(url.pathname) && await require('./recover').route(url, req, res, pool, { send, readBody, publicUser })) return true;
     if ((url.pathname === '/api/save' || url.pathname === '/api/load') && await require('./saves').route(url, req, res, pool, { send, readBody, publicUser })) return true;
     if (url.pathname === '/api/register' && req.method === 'POST') {
