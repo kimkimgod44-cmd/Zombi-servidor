@@ -8,7 +8,8 @@ const OWNERS = (process.env.OWNER_NAMES || '').split(',').map(s => s.trim().toLo
 const pool = Pool && process.env.DATABASE_URL
   ? new Pool({ connectionString: process.env.DATABASE_URL, ssl: process.env.DATABASE_SSL === '0' ? false : { rejectUnauthorized: false }, max: 5 })
   : null;
-const TOP_COLS = { kills: 'kills', pts: 'pts', rounds: 'rounds', games: 'games', best: 'best', bw: 'bw' };
+// rank: misma fórmula que el juego para los puntos de rango: bajas + 10 × mejor ronda + 2 × headshots
+const TOP_COLS = { kills: 'kills', pts: 'pts', rounds: 'rounds', games: 'games', best: 'best', bw: 'bw', rank: '(kills + 10*bw + 2*hs)' };
 const NAME_RE = /^[\p{L}\p{N}_ .-]{3,16}$/u;
 
 async function init() {
@@ -151,9 +152,11 @@ async function handle(req, res) {
       return true;
     }
     if (url.pathname === '/api/top' && req.method === 'GET') {
-      const col = TOP_COLS[url.searchParams.get('f')] || 'kills';
+      const f = url.searchParams.get('f');
+      const col = TOP_COLS[f] || 'kills';
       const q = await pool.query(`SELECT * FROM users ORDER BY ${col} DESC, name_lc ASC LIMIT 50`);
-      send(res, 200, { list: q.rows.map(publicUser) });
+      // En el top de rango, las 10 primeras cuentas llevan su posición (10 = la más baja del top, 1 = la primera).
+      send(res, 200, { list: q.rows.map((r, i) => ({ ...publicUser(r), rp: (Number(r.kills) || 0) + 10 * (Number(r.bw) || 0) + 2 * (Number(r.hs) || 0), top: f === 'rank' && i < 10 ? i + 1 : 0 })) });
       return true;
     }
     if (url.pathname.startsWith('/api/clan/')) {
