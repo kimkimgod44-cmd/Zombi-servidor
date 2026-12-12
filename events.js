@@ -41,17 +41,35 @@ async function listFor(pool, name) {
   return out;
 }
 
+// Todos los eventos (activos, terminados y próximos) para la pantalla de eventos del lobby.
+async function listAll(pool, name) {
+  const now = Date.now();
+  const evs = (await pool.query('SELECT id, title, body, image, starts, ends, rewards, missions FROM events WHERE NOT deleted ORDER BY id DESC LIMIT 50')).rows;
+  const out = [];
+  for (const e of evs) {
+    const claimed = (await pool.query('SELECT 1 FROM event_claims WHERE event_id=$1 AND name_lc=$2', [e.id, name])).rows.length > 0;
+    const missions = JSON.parse(e.missions || '[]');
+    const done = (await pool.query('SELECT idx FROM event_missions WHERE event_id=$1 AND name_lc=$2 AND done', [e.id, name])).rows.map(r => r.idx);
+    const mdone = missions.map((_, i) => done.includes(i));
+    const status = Number(e.starts) > now ? 'upcoming' : Number(e.ends) > now ? 'active' : 'ended';
+    out.push({ id: e.id, title: e.title, body: e.body, image: e.image, starts: Number(e.starts), ends: Number(e.ends), status,
+      rewards: JSON.parse(e.rewards), missions, missionsDone: mdone, claimed, can_claim: status === 'active' && !claimed && mdone.every(Boolean) });
+  }
+  return out;
+}
+
 async function route(url, req, res, pool, h) {
   const p = url.pathname;
   if (!p.startsWith('/api/events') && p !== '/api/rewards/event/create' && !p.startsWith('/api/rewards/event/') && p !== '/api/rewards/ban' && p !== '/api/rewards/unban' && p !== '/api/rewards/bans') return false;
   const b = await h.readBody(req);
 
   // ----- jugador -----
-  if (p === '/api/events' || p === '/api/events/claim') {
+  if (p === '/api/events' || p === '/api/events/claim' || p === '/api/events/all') {
     const me = await pool.query('SELECT name_lc, ban_until, ban_reason FROM users WHERE token=$1', [String(b.token || '')]);
     if (!me.rows.length) { h.send(res, 401, { err: 'Sesión no válida.' }); return true; }
     const name = me.rows[0].name_lc;
     if (p === '/api/events') { h.send(res, 200, { list: await listFor(pool, name) }); return true; }
+    if (p === '/api/events/all') { h.send(res, 200, { list: await listAll(pool, name) }); return true; }
     const id = parseInt(b.id, 10) || 0;
     const ev = (await pool.query('SELECT * FROM events WHERE id=$1 AND NOT deleted', [id])).rows[0];
     const now = Date.now();
@@ -149,3 +167,4 @@ async function route(url, req, res, pool, h) {
 }
 
 module.exports = { init, route, banInfo, PERM };
+        
