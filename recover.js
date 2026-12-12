@@ -13,6 +13,19 @@ function _setSender(fn) { sender = fn; }
 // opcional, RESEND_FROM (remitente verificado). Sin RESEND_FROM se usa el remitente de prueba de Resend.
 async function sendMail(to, subject, text) {
   if (sender) return sender(to, subject, text);
+  // Google Apps Script (gratis, sin dominio ni teléfono): manda el correo desde una cuenta de Gmail.
+  const gsUrl = process.env.APPS_SCRIPT_URL;
+  if (gsUrl) {
+    const r = await fetch(gsUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain' },
+      body: JSON.stringify({ secret: process.env.APPS_SCRIPT_SECRET || '', to, subject, text }),
+      signal: AbortSignal.timeout(25000),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || j.ok === false) throw new Error('Apps Script ' + r.status + ': ' + (j.err || 'sin respuesta válida'));
+    return;
+  }
   const apiKey = process.env.RESEND_API_KEY;
   if (apiKey) {
     const r = await fetch('https://api.resend.com/emails', {
@@ -82,7 +95,7 @@ async function route(url, req, res, pool, h) {
     const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
     const now = Date.now();
     // Sin correo configurado no hay nada que enviar: se avisa de inmediato.
-    if (!sender && !process.env.RESEND_API_KEY && (!process.env.GMAIL_USER || !process.env.GMAIL_APP_PASSWORD))
+    if (!sender && !process.env.APPS_SCRIPT_URL && !process.env.RESEND_API_KEY && (!process.env.GMAIL_USER || !process.env.GMAIL_APP_PASSWORD))
       return fail(503, 'Correo no configurado');
     await pool.query(`INSERT INTO recover_codes (email, code_hash, expires, attempts, created) VALUES ($1,$2,$3,0,$4)
       ON CONFLICT (email) DO UPDATE SET code_hash=EXCLUDED.code_hash, expires=EXCLUDED.expires, attempts=0, created=EXCLUDED.created`,
@@ -124,4 +137,3 @@ async function route(url, req, res, pool, h) {
 }
 
 module.exports = { initRecover, route, _setSender };
-    
