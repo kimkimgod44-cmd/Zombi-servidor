@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Premios · Dead Kingdom</title>
+<style>
+body{margin:0;font:15px system-ui,sans-serif;background:#0d0f12;color:#eee}
+main{max-width:720px;margin:0 auto;padding:18px}
+h1{font-size:20px;margin:8px 0 14px}
+.box{background:#171a1f;border:1px solid #2a2f37;border-radius:10px;padding:16px;margin-bottom:14px}
+label{display:block;font-size:13px;opacity:.85;margin:10px 0 4px}
+input,select,textarea{width:100%;box-sizing:border-box;padding:9px;border-radius:8px;border:1px solid #3a414c;background:#0d0f12;color:#eee;font:inherit}
+button{padding:10px 14px;border:0;border-radius:8px;background:#8a2a1a;color:#fff;font:700 14px system-ui;cursor:pointer;margin-top:12px}
+button.sec{background:#2a2f37}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.msg{margin-top:10px;font-weight:600}
+.ok{color:#7fd17f}.err{color:#f08080}
+.item{border-bottom:1px solid #2a2f37;padding:8px 0;font-size:13px}
+.item small{opacity:.7}
+</style></head><body><main>
+<h1>Premios · Dead Kingdom</h1>
+
+<div class="box" id="login">
+  <label>Usuario o correo de tu cuenta de juego</label><input id="lu" autocomplete="username">
+  <label>Contraseña</label><input id="lp" type="password" autocomplete="current-password">
+  <button id="lbtn">Entrar</button>
+  <div class="msg err" id="lmsg"></div>
+</div>
+
+<div id="panel" style="display:none">
+  <div class="box">
+    <h2 style="font-size:16px;margin:0 0 6px">Dar premio</h2>
+    <label>¿A quién?</label>
+    <select id="scope">
+      <option value="uid">Por ID (8 dígitos)</option>
+      <option value="email">Por correo</option>
+      <option value="name">Por nombre de usuario</option>
+      <option value="top">Top global (primeros N)</option>
+      <option value="all">Todos los jugadores</option>
+    </select>
+    <div id="valueWrap"><label>Dato</label><input id="value" placeholder="ID, correo o nombre"></div>
+    <div id="topWrap" style="display:none"><label>Cuántos del top (1 a 10)</label><input id="topN" type="number" min="1" max="10" value="10"></div>
+    <div class="row">
+      <div><label>Monedas</label><input id="coins" type="number" min="0" value="0"></div>
+      <div><label>Diamantes</label><input id="gems" type="number" min="0" value="0"></div>
+    </div>
+    <label><input id="verified" type="checkbox" style="width:auto"> Dar verificación</label>
+    <label>Objetos (IDs separados por coma: personaje, ropa, skin)</label>
+    <input id="items" placeholder="ej: pj_ninja, ropa_azul, skin_ak_dorada">
+    <label>Motivo (se guarda)</label><input id="reason" placeholder="ej: premio por el evento de diciembre">
+    <button id="send">Enviar premio</button>
+    <div class="msg" id="pmsg"></div>
+  </div>
+  <div class="box">
+    <h2 style="font-size:16px;margin:0 0 6px">Historial</h2>
+    <button class="sec" id="reload">Actualizar</button>
+    <div id="hist"></div>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+let TOKEN = sessionStorage.getItem('rw_tok') || '';
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+async function api(path, body) {
+  const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+  let j = {}; try { j = await r.json(); } catch (e) {}
+  return j;
+}
+function show(ok) { $('login').style.display = ok ? 'none' : ''; $('panel').style.display = ok ? '' : 'none'; }
+async function loadHist() {
+  const r = await api('/api/rewards/list', { token: TOKEN });
+  if (r.err) { $('pmsg').className = 'msg err'; $('pmsg').textContent = r.err; if (r.err.includes('dueño') || r.err.includes('válida')) { sessionStorage.removeItem('rw_tok'); TOKEN = ''; show(false); } return; }
+  $('hist').innerHTML = (r.list || []).map(g => {
+    const rw = JSON.parse(g.reward);
+    const what = [rw.coins ? rw.coins + ' 🪙' : '', rw.gems ? rw.gems + ' 💎' : '', rw.verified ? 'verificación' : '', rw.items && rw.items.length ? rw.items.join(', ') : ''].filter(Boolean).join(' · ');
+    return `<div class="item"><b>#${g.id}</b> ${esc(g.target)} (${g.count} cuentas) — ${esc(what)}${g.undone ? ' <i>[deshecho]</i>' : ''}<br><small>${esc(g.reason)} · ${new Date(Number(g.created)).toLocaleString()} · por ${esc(g.by_name)}</small>` +
+      (g.undone ? '' : ` <button class="sec" data-undo="${g.id}" style="margin:4px 0 0">Deshacer</button>`) + `</div>`;
+  }).join('') || '<p style="opacity:.7">Sin premios todavía.</p>';
+}
+$('lbtn').onclick = async () => {
+  $('lmsg').textContent = '';
+  const r = await api('/api/login', { name: $('lu').value.trim(), pw: $('lp').value });
+  if (r.err || !r.token) { $('lmsg').textContent = r.err || 'No se pudo entrar.'; return; }
+  TOKEN = r.token; sessionStorage.setItem('rw_tok', TOKEN); $('lp').value = '';
+  show(true); loadHist();
+};
+$('scope').onchange = () => {
+  const s = $('scope').value;
+  $('valueWrap').style.display = (s === 'all' || s === 'top') ? 'none' : '';
+  $('topWrap').style.display = s === 'top' ? '' : 'none';
+};
+$('send').onclick = async () => {
+  const scope = $('scope').value;
+  const items = $('items').value.split(',').map(x => x.trim()).filter(Boolean);
+  const reward = { coins: Number($('coins').value) || 0, gems: Number($('gems').value) || 0, verified: $('verified').checked, items };
+  const target = scope === 'all' ? 'todos los jugadores' : scope === 'top' ? 'el top global (' + $('topN').value + ')' : $('value').value;
+  if (!confirm('¿Enviar este premio a ' + target + '? Se puede deshacer desde el historial.')) return;
+  $('pmsg').textContent = 'Enviando…'; $('pmsg').className = 'msg';
+  const r = await api('/api/rewards/grant', { token: TOKEN, scope, value: $('value').value.trim(), topN: $('topN').value, reward, reason: $('reason').value.trim() });
+  if (r.err) { $('pmsg').className = 'msg err'; $('pmsg').textContent = r.err; return; }
+  $('pmsg').className = 'msg ok'; $('pmsg').textContent = 'Listo: premio #' + r.id + ' enviado a ' + r.count + ' cuenta(s).';
+  loadHist();
+};
+$('reload').onclick = loadHist;
+$('hist').addEventListener('click', async e => {
+  const b = e.target.closest('[data-undo]'); if (!b) return;
+  if (!confirm('¿Deshacer el premio #' + b.dataset.undo + '? Se restan las monedas y diamantes entregados.')) return;
+  const r = await api('/api/rewards/undo', { token: TOKEN, id: Number(b.dataset.undo) });
+  $('pmsg').className = r.err ? 'msg err' : 'msg ok'; $('pmsg').textContent = r.err || 'Premio #' + b.dataset.undo + ' deshecho.';
+  loadHist();
+});
+if (TOKEN) { show(true); loadHist(); } else show(false);
+</script></main></body></html>
