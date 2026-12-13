@@ -22,6 +22,8 @@ async function init(pool, owners) {
   await pool.query(`CREATE TABLE IF NOT EXISTS grant_deltas (
     grant_id INT NOT NULL, name_lc TEXT NOT NULL, coins BIGINT NOT NULL, gems BIGINT NOT NULL,
     items_added TEXT NOT NULL, verified_set BOOLEAN NOT NULL)`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS account_notes (
+    name_lc TEXT PRIMARY KEY, note TEXT NOT NULL DEFAULT '', updated BIGINT NOT NULL DEFAULT 0)`);
 }
 
 function clampInt(v) { const n = Math.floor(Number(v) || 0); return n < 0 ? 0 : Math.min(n, 1e9); }
@@ -141,6 +143,45 @@ async function route(url, req, res, pool, h) {
     const until = Date.now() + amount * UNIT[b.unit];
     await pool.query('UPDATE users SET chat_mute_until=$2 WHERE name_lc=$1', [t[0].name_lc, until]);
     h.send(res, 200, { ok: true, until }); return true;
+  }
+
+  // Notas internas por cuenta (solo el dueño las ve)
+  if (url.pathname === '/api/rewards/note/get' || url.pathname === '/api/rewards/note/set') {
+    const uid = parseInt(String(b.uid || '').replace(/\D/g, ''), 10) || 0;
+    const t = await pool.query('SELECT name_lc, name FROM users WHERE uid=$1', [uid]);
+    if (!t.rows.length) { h.send(res, 404, { err: 'Jugador no encontrado.' }); return true; }
+    const lc = t.rows[0].name_lc;
+    if (url.pathname === '/api/rewards/note/get') {
+      const n = await pool.query('SELECT note, updated FROM account_notes WHERE name_lc=$1', [lc]);
+      h.send(res, 200, { note: n.rows[0] ? n.rows[0].note : '', updated: n.rows[0] ? Number(n.rows[0].updated) : 0 }); return true;
+    }
+    const note = String(b.note || '').slice(0, 1000);
+    await pool.query(`INSERT INTO account_notes (name_lc, note, updated) VALUES ($1,$2,$3)
+      ON CONFLICT (name_lc) DO UPDATE SET note = EXCLUDED.note, updated = EXCLUDED.updated`, [lc, note, Date.now()]);
+    h.send(res, 200, { ok: true }); return true;
+  }
+
+  // Cerrar la sesión de una cuenta en todos sus dispositivos (sin banearla)
+  if (url.pathname === '/api/rewards/session/kick') {
+    const uid = parseInt(String(b.uid || '').replace(/\D/g, ''), 10) || 0;
+    const t = await pool.query('SELECT name_lc FROM users WHERE uid=$1', [uid]);
+    if (!t.rows.length) { h.send(res, 404, { err: 'Jugador no encontrado.' }); return true; }
+    await pool.query('UPDATE users SET token=NULL WHERE name_lc=$1', [t.rows[0].name_lc]);
+    h.send(res, 200, { ok: true }); return true;
+  }
+
+  // Auditoría: premios que fueron deshechos
+  if (url.pathname === '/api/rewards/undone') {
+    const q = await pool.query(`SELECT id, by_name, reason, created, count, reward FROM grants WHERE undone = TRUE ORDER BY id DESC LIMIT 100`);
+    h.send(res, 200, { list: q.rows.map(r => ({ id: Number(r.id), by: r.by_name, reason: r.reason, t: Number(r.created) || 0, count: Number(r.count) || 0, reward: JSON.parse(r.reward || '{}') })) }); return true;
+  }
+
+  // Cuentas que más premios han recibido (premios vigentes)
+  if (url.pathname === '/api/rewards/top-rewards') {
+    const q = await pool.query(`SELECT u.uid, u.name, COUNT(*) AS premios, COALESCE(SUM(d.coins),0) AS monedas, COALESCE(SUM(d.gems),0) AS gemas
+      FROM grant_deltas d JOIN users u ON u.name_lc = d.name_lc JOIN grants g ON g.id = d.grant_id
+      WHERE g.undone = FALSE GROUP BY u.uid, u.name ORDER BY premios DESC, monedas DESC LIMIT 50`);
+    h.send(res, 200, { list: q.rows.map(r => ({ uid: String(r.uid || 0).padStart(8, '0'), n: r.name, premios: Number(r.premios), monedas: Number(r.monedas), gemas: Number(r.gemas) })) }); return true;
   }
 
   if (url.pathname === '/api/rewards/list') {
