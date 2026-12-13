@@ -1,0 +1,106 @@
+--- orig/rewards.js	2026-12-13 04:43:26.052926249 +0000
++++ new/rewards.js	2026-12-13 04:43:26.209250194 +0000
+@@ -78,15 +78,71 @@
+     const q = String(b.q || '').trim().toLowerCase().replace(/[%_]/g, '');
+     const limit = Math.min(200, Math.max(1, Math.floor(Number(b.limit) || 100)));
+     const offset = Math.max(0, Math.floor(Number(b.offset) || 0));
+-    const uidNum = /^\d{1,8}$/.test(q) ? parseInt(q, 10) : -1;
++    const has = (v) => v !== undefined && v !== null && String(v).trim() !== '';
++    const conds = [], params = [];
++    if (q) {
++      const uidNum = /^\d{1,8}$/.test(q) ? parseInt(q, 10) : -1;
++      params.push(uidNum); const iUid = params.length;
++      params.push('%' + q + '%'); const iLike = params.length;
++      conds.push(`(uid = $${iUid} OR name_lc LIKE $${iLike} OR email LIKE $${iLike})`);
++    }
++    // Búsqueda avanzada (todos los filtros son opcionales)
++    if (has(b.minKills)) { params.push(Math.max(0, Math.floor(Number(b.minKills)) || 0)); conds.push(`kills >= $${params.length}`); }
++    if (has(b.maxKills)) { params.push(Math.max(0, Math.floor(Number(b.maxKills)) || 0)); conds.push(`kills <= $${params.length}`); }
++    const toMs = (v) => { const t = Date.parse(String(v)); return Number.isFinite(t) ? t : null; };
++    if (has(b.createdFrom) && toMs(b.createdFrom) !== null) { params.push(toMs(b.createdFrom)); conds.push(`created >= $${params.length}`); }
++    if (has(b.createdTo) && toMs(b.createdTo) !== null) { params.push(toMs(b.createdTo) + 86400000); conds.push(`created < $${params.length}`); }
++    if (b.email === 'yes') conds.push(`email IS NOT NULL AND email <> ''`);
++    if (b.email === 'no') conds.push(`(email IS NULL OR email = '')`);
++    if (b.verified === 'yes') conds.push('verified_grant = TRUE');
++    if (b.verified === 'no') conds.push('verified_grant = FALSE');
++    if (b.banned === 'yes' || b.banned === 'no') {
++      params.push(Date.now());
++      conds.push(b.banned === 'yes' ? `ban_until > $${params.length}` : `ban_until <= $${params.length}`);
++    }
++    const where = conds.length ? 'WHERE ' + conds.join(' AND ') : '';
++    params.push(limit, offset);
+     const rows = (await pool.query(
+-      `SELECT uid, name, email, kills, bw, coins, gems, items, verified_grant FROM users
+-       WHERE $1 = '' OR uid = $2 OR name_lc LIKE $3 OR email LIKE $3
+-       ORDER BY uid ASC LIMIT $4 OFFSET $5`,
+-      [q, uidNum, '%' + q + '%', limit, offset])).rows;
+-    h.send(res, 200, { list: rows.map(r => ({ uid: String(r.uid || 0).padStart(8, '0'), n: r.name, email: r.email || '', kills: Number(r.kills) || 0, bw: Number(r.bw) || 0, coins: Number(r.coins) || 0, gems: Number(r.gems) || 0, items: JSON.parse(r.items || '[]'), verified: OWNERS.includes(String(r.name).toLowerCase()) || !!r.verified_grant })) });
++      `SELECT uid, name, email, kills, bw, coins, gems, items, verified_grant, created, ban_until FROM users ${where}
++       ORDER BY uid ASC LIMIT $${params.length - 1} OFFSET $${params.length}`, params)).rows;
++    const now = Date.now();
++    h.send(res, 200, { list: rows.map(r => ({ uid: String(r.uid || 0).padStart(8, '0'), n: r.name, email: r.email || '', kills: Number(r.kills) || 0, bw: Number(r.bw) || 0, coins: Number(r.coins) || 0, gems: Number(r.gems) || 0, items: JSON.parse(r.items || '[]'), verified: OWNERS.includes(String(r.name).toLowerCase()) || !!r.verified_grant, created: Number(r.created) || 0, banned: Number(r.ban_until) > now })) });
+     return true;
+   }
++
++  // Historial de premios de una cuenta (incluye los deshechos, marcados)
++  if (url.pathname === '/api/rewards/account/grants') {
++    const uid = parseInt(String(b.uid || '').replace(/\D/g, ''), 10) || 0;
++    const nm = String(b.name || '').trim().toLowerCase();
++    const t = uid
++      ? await pool.query('SELECT name_lc, name FROM users WHERE uid=$1', [uid])
++      : await pool.query('SELECT name_lc, name FROM users WHERE name_lc=$1', [nm]);
++    if (!t.rows.length) { h.send(res, 404, { err: 'Jugador no encontrado.' }); return true; }
++    const q = await pool.query(`SELECT g.id, g.by_name, g.reason, g.created, g.undone, d.coins, d.gems, d.items_added, d.verified_set
++      FROM grant_deltas d JOIN grants g ON g.id = d.grant_id WHERE d.name_lc = $1 ORDER BY g.created DESC LIMIT 100`, [t.rows[0].name_lc]);
++    h.send(res, 200, { name: t.rows[0].name, list: q.rows.map(r => ({ id: Number(r.id), by: r.by_name, reason: r.reason, t: Number(r.created) || 0, undone: !!r.undone, coins: Number(r.coins) || 0, gems: Number(r.gems) || 0, items: JSON.parse(r.items_added || '[]'), verified: !!r.verified_set })) });
++    return true;
++  }
++
++  // Silenciar / quitar silencio del chat (máximo 30 días)
++  if (url.pathname === '/api/rewards/chat/mute' || url.pathname === '/api/rewards/chat/unmute') {
++    const t = await targets(pool, b);
++    if (!t) { h.send(res, 400, { err: 'Destino no válido.' }); return true; }
++    if (!t.length) { h.send(res, 404, { err: 'Nadie coincide con ese destino.' }); return true; }
++    if (t.length !== 1) { h.send(res, 400, { err: 'El silencio es para una sola cuenta.' }); return true; }
++    if (OWNERS.includes(t[0].name_lc)) { h.send(res, 400, { err: 'No puedes silenciar una cuenta de dueño.' }); return true; }
++    if (url.pathname === '/api/rewards/chat/unmute') {
++      await pool.query('UPDATE users SET chat_mute_until=0 WHERE name_lc=$1', [t[0].name_lc]);
++      h.send(res, 200, { ok: true }); return true;
++    }
++    const UNIT = { minutes: 60000, hours: 3600000, days: 86400000 };
++    const amount = Math.floor(Number(b.amount) || 0);
++    if (!UNIT[b.unit] || amount < 1 || amount * UNIT[b.unit] > 30 * 86400000) { h.send(res, 400, { err: 'Duración no válida (máximo 30 días).' }); return true; }
++    const until = Date.now() + amount * UNIT[b.unit];
++    await pool.query('UPDATE users SET chat_mute_until=$2 WHERE name_lc=$1', [t[0].name_lc, until]);
++    h.send(res, 200, { ok: true, until }); return true;
++  }
++
+   if (url.pathname === '/api/rewards/list') {
+     const q = await pool.query('SELECT id, by_name, kind, target, reward, reason, created, count, undone FROM grants ORDER BY id DESC LIMIT 50');
+     h.send(res, 200, { list: q.rows }); return true;
+--- orig/social.js	2026-12-13 04:43:26.195772628 +0000
++++ new/social.js	2026-12-13 04:43:26.209539946 +0000
+@@ -14,13 +14,14 @@
+     id SERIAL PRIMARY KEY, channel TEXT NOT NULL, name_lc TEXT NOT NULL, name TEXT NOT NULL,
+     text TEXT NOT NULL, created BIGINT NOT NULL)`);
+   await pool.query('CREATE INDEX IF NOT EXISTS chat_msgs_ch ON chat_msgs (channel, id)');
++  await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS chat_mute_until BIGINT NOT NULL DEFAULT 0');
+   await pool.query(`CREATE TABLE IF NOT EXISTS announcements (
+     id SERIAL PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '',
+     created BIGINT NOT NULL, deleted BOOLEAN NOT NULL DEFAULT FALSE)`);
+ }
+ 
+ async function whoIs(pool, token) {
+-  const r = await pool.query('SELECT name, name_lc, ban_until, ban_reason FROM users WHERE token=$1', [String(token || '')]);
++  const r = await pool.query('SELECT name, name_lc, ban_until, ban_reason, chat_mute_until FROM users WHERE token=$1', [String(token || '')]);
+   return r.rows[0] || null;
+ }
+ 
+@@ -57,6 +58,7 @@
+   const ban = require('./events').banInfo(me);
+   if (p === '/api/chat/send') {
+     if (ban) { h.send(res, 403, { err: 'Cuenta baneada: no puedes escribir en el chat.' }); return true; }
++    if (Number(me.chat_mute_until) > now) { h.send(res, 403, { err: 'Estás silenciado en el chat hasta ' + new Date(Number(me.chat_mute_until)).toLocaleString('es') + '.' }); return true; }
+     const ch = b.channel === 'friends' ? 'friends' : 'lobby';
+     const text = String(b.text || '').replace(/\s+/g, ' ').trim();
+     if (text.length < 1 || text.length > CHAT_MAX) { h.send(res, 400, { err: 'El mensaje debe tener de 1 a ' + CHAT_MAX + ' caracteres.' }); return true; }

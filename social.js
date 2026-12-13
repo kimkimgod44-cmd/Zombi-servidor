@@ -14,13 +14,14 @@ async function init(pool, owners) {
     id SERIAL PRIMARY KEY, channel TEXT NOT NULL, name_lc TEXT NOT NULL, name TEXT NOT NULL,
     text TEXT NOT NULL, created BIGINT NOT NULL)`);
   await pool.query('CREATE INDEX IF NOT EXISTS chat_msgs_ch ON chat_msgs (channel, id)');
+  await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS chat_mute_until BIGINT NOT NULL DEFAULT 0');
   await pool.query(`CREATE TABLE IF NOT EXISTS announcements (
     id SERIAL PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '',
     created BIGINT NOT NULL, deleted BOOLEAN NOT NULL DEFAULT FALSE)`);
 }
 
 async function whoIs(pool, token) {
-  const r = await pool.query('SELECT name, name_lc, ban_until, ban_reason FROM users WHERE token=$1', [String(token || '')]);
+  const r = await pool.query('SELECT name, name_lc, ban_until, ban_reason, chat_mute_until FROM users WHERE token=$1', [String(token || '')]);
   return r.rows[0] || null;
 }
 
@@ -57,6 +58,7 @@ async function route(url, req, res, pool, h) {
   const ban = require('./events').banInfo(me);
   if (p === '/api/chat/send') {
     if (ban) { h.send(res, 403, { err: 'Cuenta baneada: no puedes escribir en el chat.' }); return true; }
+    if (Number(me.chat_mute_until) > now) { h.send(res, 403, { err: 'Estás silenciado en el chat hasta ' + new Date(Number(me.chat_mute_until)).toLocaleString('es') + '.' }); return true; }
     const ch = b.channel === 'friends' ? 'friends' : 'lobby';
     const text = String(b.text || '').replace(/\s+/g, ' ').trim();
     if (text.length < 1 || text.length > CHAT_MAX) { h.send(res, 400, { err: 'El mensaje debe tener de 1 a ' + CHAT_MAX + ' caracteres.' }); return true; }
