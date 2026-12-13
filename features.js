@@ -18,6 +18,8 @@ async function init(pool, owners) {
   await pool.query(`CREATE TABLE IF NOT EXISTS season_kills (season TEXT NOT NULL, name_lc TEXT NOT NULL, kills INT NOT NULL DEFAULT 0, PRIMARY KEY (season, name_lc))`);
   await pool.query(`CREATE TABLE IF NOT EXISTS dm_msgs (id SERIAL PRIMARY KEY, from_lc TEXT NOT NULL, to_lc TEXT NOT NULL, text TEXT NOT NULL, created BIGINT NOT NULL)`);
   await pool.query('CREATE INDEX IF NOT EXISTS dm_pair ON dm_msgs (from_lc, to_lc, id)');
+  await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS custom_icon TEXT NOT NULL DEFAULT ''");
+  await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS custom_banner TEXT NOT NULL DEFAULT ''");
   await pool.query(`CREATE TABLE IF NOT EXISTS reports (id SERIAL PRIMARY KEY, by_lc TEXT NOT NULL, target_lc TEXT NOT NULL,
     reason TEXT NOT NULL, created BIGINT NOT NULL, status TEXT NOT NULL DEFAULT 'open')`);
 }
@@ -53,7 +55,7 @@ function uidNum(v) { return parseInt(String(v || '').replace(/\D/g, ''), 10) || 
 
 async function route(url, req, res, pool, h) {
   const p = url.pathname;
-  const known = ['/api/season', '/api/rank/history', '/api/dm/send', '/api/dm/list', '/api/dm/threads', '/api/report', '/api/rewards/reports', '/api/rewards/report/close'];
+  const known = ['/api/cosmetic', '/api/rewards/cosmetic/set', '/api/rewards/rank/set', '/api/season', '/api/rank/history', '/api/dm/send', '/api/dm/list', '/api/dm/threads', '/api/report', '/api/rewards/reports', '/api/rewards/report/close'];
   if (!known.includes(p)) return false;
   const b = await h.readBody(req);
   const now = Date.now();
@@ -65,6 +67,12 @@ async function route(url, req, res, pool, h) {
     h.send(res, 200, { id: s.id, name: s.name, ends: s.ends, days_left: Math.max(0, Math.ceil((s.ends - now) / DAY)),
       top: top.map(r => ({ n: r.name, uid: String(r.uid || 0).padStart(8, '0'), kills: Number(r.kills) })) });
     return true;
+  }
+
+  if (p === '/api/cosmetic') {
+    const t = await pool.query('SELECT custom_icon, custom_banner FROM users WHERE uid=$1', [uidNum(b.uid)]);
+    if (!t.rows[0]) { h.send(res, 404, { err: 'Jugador no encontrado.' }); return true; }
+    h.send(res, 200, { icon: t.rows[0].custom_icon || '', banner: t.rows[0].custom_banner || '' }); return true;
   }
 
   if (p === '/api/rank/history') {
@@ -139,6 +147,26 @@ async function route(url, req, res, pool, h) {
       WHERE r.status='open' ORDER BY r.id DESC LIMIT 100`)).rows;
     h.send(res, 200, { list: rows.map(r => ({ id: Number(r.id), reason: r.reason, t: Number(r.created), by: r.by_name,
       target: r.target_name, uid: String(r.target_uid || 0).padStart(8, '0'), kills: Number(r.target_kills) || 0 })) }); return true;
+  }
+  if (p === '/api/rewards/cosmetic/set') {
+    const t = await pool.query('SELECT name_lc FROM users WHERE uid=$1', [uidNum(b.uid)]);
+    if (!t.rows[0]) { h.send(res, 404, { err: 'Jugador no encontrado.' }); return true; }
+    const okImg = (v, max) => v === '' || (typeof v === 'string' && v.length <= max && /^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+\/=]+$/.test(v));
+    if (b.icon !== undefined && !okImg(b.icon, 200000)) { h.send(res, 400, { err: 'El icono debe ser PNG, JPG, WEBP o GIF de máximo ~150 KB.' }); return true; }
+    if (b.banner !== undefined && !okImg(b.banner, 600000)) { h.send(res, 400, { err: 'El banner debe ser PNG, JPG, WEBP o GIF de máximo ~450 KB.' }); return true; }
+    if (b.icon !== undefined) await pool.query('UPDATE users SET custom_icon=$2 WHERE name_lc=$1', [t.rows[0].name_lc, b.icon]);
+    if (b.banner !== undefined) await pool.query('UPDATE users SET custom_banner=$2 WHERE name_lc=$1', [t.rows[0].name_lc, b.banner]);
+    h.send(res, 200, { ok: true }); return true;
+  }
+  if (p === '/api/rewards/rank/set') {
+    const t = await pool.query('SELECT name_lc FROM users WHERE uid=$1', [uidNum(b.uid)]);
+    if (!t.rows[0]) { h.send(res, 404, { err: 'Jugador no encontrado.' }); return true; }
+    const r = parseInt(b.rank, 10);
+    if (!(r >= 0 && r < RANK_MIN.length)) { h.send(res, 400, { err: 'Rango no válido (1 a 9).' }); return true; }
+    const kills = RANK_MIN[r];
+    await pool.query('UPDATE users SET kills=$2 WHERE name_lc=$1', [t.rows[0].name_lc, kills]);
+    for (let i = 0; i <= r; i++) await pool.query('INSERT INTO rank_log (name_lc, rank_idx, at) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING', [t.rows[0].name_lc, i, Date.now()]);
+    h.send(res, 200, { ok: true, kills }); return true;
   }
   if (p === '/api/rewards/report/close') {
     await pool.query(`UPDATE reports SET status='closed' WHERE id=$1`, [parseInt(b.id, 10) || 0]);

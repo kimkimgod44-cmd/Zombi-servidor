@@ -36,6 +36,7 @@ function analyze(r, now) {
     age_days: r1(ageD), rank: rankOf(kills), kills, bw: Number(r.bw) || 0, hs, hits, shots: Number(r.shots) || 0,
     hs_pct: hits > 0 ? Math.round(acc * 100) : 0, deaths: Number(r.deaths) || 0, matches: Number(r.matches) || 0,
     games: Number(r.games) || 0, boss: Number(r.boss) || 0, play_h: r1(playH), kills_per_hour: Math.round(kph),
+    pts: Number(r.pts) || 0, best: Number(r.best) || 0, rounds: Number(r.rounds) || 0,
     flags, score: flags.length * 10 + Math.min(kph / 1000, 20)
   };
 }
