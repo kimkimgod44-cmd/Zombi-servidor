@@ -69,7 +69,7 @@ const server = http.createServer(async (req, res) => {
 // ============================ game constants ============================
 const W = 240; // world is W x W metres (server units == scene units)
 const TICK_MS = 50; // 20 authoritative updates per second
-const MAX_PLAYERS = 8;
+const MAX_PLAYERS = 2500;
 const PLAYER_R = 0.5;
 const WALK = 4.2;
 const RUN = 7.0;
