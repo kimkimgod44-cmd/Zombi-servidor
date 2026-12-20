@@ -61,6 +61,8 @@ async function initDB() {
       ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_expires_at TIMESTAMPTZ;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_sent_at TIMESTAMPTZ;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS player_id VARCHAR(20) UNIQUE;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS handle VARCHAR(16);
+      CREATE UNIQUE INDEX IF NOT EXISTS users_handle_uq ON users (lower(handle)) WHERE handle IS NOT NULL;
 
       CREATE TABLE IF NOT EXISTS global_leaderboard (
         user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
@@ -252,8 +254,16 @@ async function sendWelcomeEmail(user) {
 // Registro con Gmail: crea la cuenta NO verificada y envía el correo
 app.post('/api/auth/register', async (req, res) => {
   const { email, password, username } = req.body || {};
-  if (!email || !password || !username) {
+  const handle = String((req.body || {}).handle || '').trim();
+  if (!email || !password || !username || !handle) {
     return res.status(400).json({ error: 'Faltan campos obligatorios' });
+  }
+  const NAME_OK = /^[A-Za-z0-9_.-]{3,16}$/;
+  if (!NAME_OK.test(handle)) {
+    return res.status(400).json({ error: 'El User debe tener de 3 a 16 caracteres (letras, números, _ . -).' });
+  }
+  if (!NAME_OK.test(String(username).trim())) {
+    return res.status(400).json({ error: 'El Apodo debe tener de 3 a 16 caracteres (letras, números, _ . -).' });
   }
   if (password.length < 8) {
     return res.status(400).json({ error: 'La contraseña debe tener al menos 8 caracteres' });
@@ -261,6 +271,19 @@ app.post('/api/auth/register', async (req, res) => {
   if (!requireDB(res)) return;
   if (!MAIL_CONFIGURED) {
     return res.status(503).json({ error: 'El servidor no puede enviar correos de verificación todavía.' });
+  }
+  try {
+    const taken = await pool.query(
+      'SELECT handle, username FROM users WHERE lower(handle) = lower($1) OR lower(username) = lower($2) LIMIT 1',
+      [handle, String(username).trim()]
+    );
+    if (taken.rows.length) {
+      const t = taken.rows[0];
+      const what = t.handle && t.handle.toLowerCase() === handle.toLowerCase() ? 'Ese User ya está en uso.' : 'Ese Apodo ya está en uso.';
+      return res.status(409).json({ error: what + ' Elige otro.' });
+    }
+  } catch (err) {
+    return res.status(500).json({ error: 'No se pudo validar el registro.' });
   }
 
   const cleanEmail = String(email).trim().toLowerCase();
@@ -272,8 +295,8 @@ app.post('/api/auth/register', async (req, res) => {
     for (let attempt = 0; attempt < 5; attempt++) {
       try {
         const q = await pool.query(
-          'INSERT INTO users (email, password_hash, username, verified, player_id) VALUES ($1, $2, $3, false, $4) RETURNING id, email, username, player_id',
-          [cleanEmail, hash, String(username).trim(), pid]
+          'INSERT INTO users (email, password_hash, username, verified, player_id, handle) VALUES ($1, $2, $3, false, $4, $5) RETURNING id, email, username, player_id, handle',
+          [cleanEmail, hash, String(username).trim(), pid, handle]
         );
         user = q.rows[0];
         break;
