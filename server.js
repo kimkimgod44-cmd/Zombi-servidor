@@ -534,78 +534,146 @@ app.get('/api/health', (req, res) => {
 });
 
 // ========================================================
-// 5. MULTIJUGADOR COOPERATIVO EN TIEMPO REAL (WEBSOCKETS)
+// 5. MULTIJUGADOR POR SALAS (WEBSOCKETS)
+//    Cada jugador entra a una sala-mundo. Movimiento, disparos y chat
+//    solo llegan a los jugadores de esa sala.
 // ========================================================
 const wss = new WebSocketServer({ server });
-const players = new Map(); // socket -> playerData
+const clients = new Map();   // ws -> { id, username, room }
+const rooms = new Map();     // code -> { code, host, members: Set<ws>, createdAt }
+const MAX_ROOM = 8;
+
+function roomCode() {
+  const chars = PLAYER_ID_ALPHABET;
+  let c;
+  do {
+    c = 'CX-' + Array.from(crypto.randomBytes(4), (x) => chars[x % chars.length]).join('');
+  } while (rooms.has(c));
+  return c;
+}
+
+function sendTo(ws, data) {
+  if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(data));
+}
+
+function roomMembers(room, exclude = null) {
+  return Array.from(room.members).filter((w) => w !== exclude).map((w) => clients.get(w)).filter(Boolean);
+}
+
+function broadcastRoom(room, data, exclude = null) {
+  const payload = JSON.stringify(data);
+  for (const w of room.members) {
+    if (w !== exclude && w.readyState === WebSocket.OPEN) w.send(payload);
+  }
+}
+
+function leaveRoom(ws) {
+  const me = clients.get(ws);
+  if (!me || !me.room) return;
+  const room = rooms.get(me.room);
+  me.room = null;
+  if (!room) return;
+  room.members.delete(ws);
+  if (room.members.size === 0) {
+    rooms.delete(room.code);
+  } else {
+    if (room.host === me.id) {
+      const next = clients.get(room.members.values().next().value);
+      room.host = next ? next.id : room.host;
+    }
+    broadcastRoom(room, { type: 'player_left', id: me.id });
+  }
+}
+
+function roomPlayers(room) {
+  return roomMembers(room).map((p) => ({ id: p.id, username: p.username, x: p.x || 0, y: p.y || 0, z: p.z || 16, yaw: p.yaw || 0, action: 'idle', health: 100 }));
+}
+
+function joinRoom(ws, room) {
+  const me = clients.get(ws);
+  leaveRoom(ws);
+  room.members.add(ws);
+  me.room = room.code;
+  const players = roomPlayers(room);
+  const hostMe = roomMembers(room).find((p) => p.id === room.host);
+  sendTo(ws, { type: 'room_joined', code: room.code, host: hostMe ? hostMe.username : me.username, players: players.map((p) => p.username), selfId: me.id });
+  sendTo(ws, { type: 'init', selfId: me.id, players: players.filter((p) => p.id !== me.id) });
+  broadcastRoom(room, { type: 'player_joined', player: { id: me.id, username: me.username, x: 0, y: 0, z: 16, yaw: 0, action: 'idle', health: 100 } }, ws);
+}
 
 wss.on('connection', (ws) => {
-  const playerId = 'p_' + Math.random().toString(36).substring(2, 9);
+  const id = 'p_' + crypto.randomBytes(4).toString('hex');
+  clients.set(ws, { id, username: 'Superviviente', room: null, x: 0, y: 0, z: 16, yaw: 0 });
+  sendTo(ws, { type: 'init', selfId: id, players: [] });
 
   ws.on('message', (message) => {
-    try {
-      const msg = JSON.parse(message);
+    let msg;
+    try { msg = JSON.parse(message); } catch (e) { return; }
+    const me = clients.get(ws);
+    if (!me) return;
 
-      if (msg.type === 'join') {
-        players.set(ws, {
-          id: playerId,
-          username: msg.username || 'Superviviente',
-          character: msg.character || 'fighter_male',
-          x: msg.x || 0,
-          y: msg.y || 0,
-          z: msg.z || 16,
-          yaw: msg.yaw || 0,
-          action: 'idle',
-          health: 100
-        });
+    if (msg.type === 'join') {
+      me.username = String(msg.username || 'Superviviente').slice(0, 20);
+      return;
+    }
 
-        const playerList = Array.from(players.values());
-        ws.send(JSON.stringify({ type: 'init', selfId: playerId, players: playerList }));
-        broadcast({ type: 'player_joined', player: players.get(ws) }, ws);
-        return;
-      }
+    if (msg.type === 'room_list') {
+      const list = Array.from(rooms.values())
+        .filter((r) => r.members.size > 0)
+        .map((r) => ({ code: r.code, count: r.members.size, names: roomMembers(r).map((p) => p.username).slice(0, 8) }));
+      sendTo(ws, { type: 'room_list', rooms: list });
+      return;
+    }
 
-      if (msg.type === 'move') {
-        const p = players.get(ws);
-        if (!p) return;
-        p.x = msg.x;
-        p.y = msg.y;
-        p.z = msg.z;
-        p.yaw = msg.yaw;
-        p.action = msg.action;
-        p.health = msg.health;
-        broadcast({ type: 'player_moved', id: playerId, x: p.x, y: p.y, z: p.z, yaw: p.yaw, action: p.action, health: p.health }, ws);
-        return;
-      }
+    if (msg.type === 'room_create') {
+      const room = { code: roomCode(), host: me.id, members: new Set(), createdAt: Date.now() };
+      rooms.set(room.code, room);
+      joinRoom(ws, room);
+      return;
+    }
 
-      if (msg.type === 'shoot') {
-        broadcast({ type: 'player_shoot', id: playerId, origin: msg.origin, direction: msg.direction, weapon: msg.weapon }, ws);
-        return;
-      }
+    if (msg.type === 'room_join') {
+      const code = String(msg.code || '').trim().toUpperCase();
+      const room = rooms.get(code);
+      if (!room) return sendTo(ws, { type: 'room_error', error: 'Esa sala no existe o ya se cerró.' });
+      if (room.members.size >= MAX_ROOM) return sendTo(ws, { type: 'room_error', error: 'La sala está llena.' });
+      joinRoom(ws, room);
+      return;
+    }
 
-      if (msg.type === 'chat') {
-        broadcast({ type: 'chat_msg', id: playerId, username: msg.username, text: msg.text });
-        return;
-      }
-    } catch (e) {
-      console.warn('Mensaje WebSocket inválido:', e.message);
+    if (msg.type === 'room_leave') {
+      leaveRoom(ws);
+      sendTo(ws, { type: 'room_left' });
+      return;
+    }
+
+    const room = me.room ? rooms.get(me.room) : null;
+    if (!room) return; // sin sala no hay sincronización
+
+    if (msg.type === 'move') {
+      me.x = msg.x; me.y = msg.y; me.z = msg.z; me.yaw = msg.yaw;
+      broadcastRoom(room, { type: 'player_moved', id: me.id, x: msg.x, y: msg.y, z: msg.z, yaw: msg.yaw, action: msg.action, health: msg.health }, ws);
+      return;
+    }
+
+    if (msg.type === 'shoot') {
+      broadcastRoom(room, { type: 'player_shoot', id: me.id, origin: msg.origin, direction: msg.direction, weapon: msg.weapon }, ws);
+      return;
+    }
+
+    if (msg.type === 'chat') {
+      const text = String(msg.text || '').trim().slice(0, 120);
+      if (!text) return;
+      broadcastRoom(room, { type: 'chat_msg', id: me.id, username: me.username, text });
+      return;
     }
   });
 
   ws.on('close', () => {
-    players.delete(ws);
-    broadcast({ type: 'player_left', id: playerId });
+    leaveRoom(ws);
+    clients.delete(ws);
   });
 });
-
-function broadcast(data, excludeWs = null) {
-  const payload = JSON.stringify(data);
-  for (const client of wss.clients) {
-    if (client !== excludeWs && client.readyState === WebSocket.OPEN) {
-      client.send(payload);
-    }
-  }
-}
 
 server.listen(port, () => {
   console.log(`Servidor Multijugador y API Dead Horizon activo en puerto ${port}`);
