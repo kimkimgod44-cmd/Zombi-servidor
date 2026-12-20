@@ -726,6 +726,12 @@ wss.on('connection', (ws) => {
     const room = me.room ? rooms.get(me.room) : null;
     if (!room) return; // sin sala no hay sincronización
 
+    // Iniciar partida: avisa a todos los de la sala (aunque sea un solo jugador)
+    if (msg.type === 'room_start') {
+      broadcastRoom(room, { type: 'room_started', code: room.code, by: me.username, members: roomMembers(room).map((p) => p.username) });
+      return;
+    }
+
     if (msg.type === 'move') {
       me.x = msg.x; me.y = msg.y; me.z = msg.z; me.yaw = msg.yaw;
       broadcastRoom(room, { type: 'player_moved', id: me.id, x: msg.x, y: msg.y, z: msg.z, yaw: msg.yaw, action: msg.action, health: msg.health }, ws);
