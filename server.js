@@ -554,6 +554,21 @@ app.post('/api/saves/cloud-save', async (req, res) => {
   }
 });
 
+// Cuentas recientes (solo nombres y fecha; nunca correos). Requiere sesión.
+app.get('/api/users/recent', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  try {
+    const r = await pool.query(
+      'SELECT username, created_at FROM users WHERE verified = true ORDER BY created_at DESC LIMIT 30'
+    );
+    res.json({ users: r.rows.map((u) => ({ nick: u.username, createdAt: u.created_at })) });
+  } catch (err) {
+    res.status(500).json({ error: 'No se pudieron cargar las cuentas.' });
+  }
+});
+
 app.get('/api/health', (req, res) => {
   res.json({ status: 'online', game: 'Dead Horizon Multiplayer Server', time: new Date() });
 });
