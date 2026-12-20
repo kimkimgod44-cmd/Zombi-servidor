@@ -61,6 +61,7 @@ async function initDB() {
       ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_expires_at TIMESTAMPTZ;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_sent_at TIMESTAMPTZ;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS player_id VARCHAR(20) UNIQUE;
+      ALTER TABLE users ALTER COLUMN email DROP NOT NULL;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS handle VARCHAR(16);
       CREATE UNIQUE INDEX IF NOT EXISTS users_handle_uq ON users (lower(handle)) WHERE handle IS NOT NULL;
 
@@ -253,88 +254,69 @@ async function sendWelcomeEmail(user) {
 
 // Registro con Gmail: crea la cuenta NO verificada y envía el correo
 app.post('/api/auth/register', async (req, res) => {
-  const { email, password, username } = req.body || {};
-  const handle = String((req.body || {}).handle || '').trim();
-  if (!email || !password || !username || !handle) {
-    return res.status(400).json({ error: 'Faltan campos obligatorios' });
-  }
+  const body = req.body || {};
+  const handle = String(body.handle || '').trim();
+  const nick = String(body.username || '').trim();
+  const password = String(body.password || '');
   const NAME_OK = /^[A-Za-z0-9_.-]{3,16}$/;
+  if (!handle || !nick || !password) {
+    return res.status(400).json({ error: 'Faltan campos: User, Apodo y contraseña.' });
+  }
   if (!NAME_OK.test(handle)) {
     return res.status(400).json({ error: 'El User debe tener de 3 a 16 caracteres (letras, números, _ . -).' });
   }
-  if (!NAME_OK.test(String(username).trim())) {
+  if (!NAME_OK.test(nick)) {
     return res.status(400).json({ error: 'El Apodo debe tener de 3 a 16 caracteres (letras, números, _ . -).' });
   }
   if (password.length < 8) {
-    return res.status(400).json({ error: 'La contraseña debe tener al menos 8 caracteres' });
+    return res.status(400).json({ error: 'La contraseña debe tener al menos 8 caracteres.' });
   }
   if (!requireDB(res)) return;
-  if (!MAIL_CONFIGURED) {
-    return res.status(503).json({ error: 'El servidor no puede enviar correos de verificación todavía.' });
-  }
+
   try {
     const taken = await pool.query(
       'SELECT handle, username FROM users WHERE lower(handle) = lower($1) OR lower(username) = lower($2) LIMIT 1',
-      [handle, String(username).trim()]
+      [handle, nick]
     );
     if (taken.rows.length) {
       const t = taken.rows[0];
       const what = t.handle && t.handle.toLowerCase() === handle.toLowerCase() ? 'Ese User ya está en uso.' : 'Ese Apodo ya está en uso.';
       return res.status(409).json({ error: what + ' Elige otro.' });
     }
-  } catch (err) {
-    return res.status(500).json({ error: 'No se pudo validar el registro.' });
-  }
 
-  const cleanEmail = String(email).trim().toLowerCase();
-  const givenId = typeof req.body.playerId === 'string' && PLAYER_ID_RE.test(req.body.playerId) ? req.body.playerId : null;
-  let user;
-  try {
+    const givenId = typeof body.playerId === 'string' && PLAYER_ID_RE.test(body.playerId) ? body.playerId : null;
     const hash = await bcrypt.hash(password, 10);
     let pid = givenId || newPlayerId();
-    for (let attempt = 0; attempt < 5; attempt++) {
+    let user = null;
+    for (let attempt = 0; attempt < 5 && !user; attempt++) {
       try {
         const q = await pool.query(
-          'INSERT INTO users (email, password_hash, username, verified, player_id, handle) VALUES ($1, $2, $3, false, $4, $5) RETURNING id, email, username, player_id, handle',
-          [cleanEmail, hash, String(username).trim(), pid, handle]
+          `INSERT INTO users (email, password_hash, username, verified, player_id, handle)
+           VALUES (NULL, $1, $2, true, $3, $4) RETURNING id, username, player_id, handle`,
+          [hash, nick, pid, handle]
         );
         user = q.rows[0];
-        break;
       } catch (err) {
         if (err.code === '23505' && String(err.constraint || '').includes('player_id')) {
-          pid = newPlayerId(); // el ID ya lo tiene otra cuenta: generamos uno nuevo
+          pid = newPlayerId();
           continue;
         }
         throw err;
       }
     }
     if (!user) return res.status(500).json({ error: 'No se pudo asignar un ID de jugador. Intenta de nuevo.' });
+
+    const token = jwt.sign({ id: user.id, username: user.username, handle: user.handle }, JWT_SECRET, { expiresIn: '30d' });
+    res.status(201).json({
+      success: true,
+      token,
+      user: { id: user.id, username: user.username, handle: user.handle, playerId: user.player_id }
+    });
   } catch (err) {
-    if (err.code === '23505') {
-      return res.status(409).json({ error: 'Ese correo ya tiene una cuenta. Inicia sesión.' });
-    }
-    return res.status(500).json({ error: 'Error al crear la cuenta.' });
+    res.status(500).json({ error: 'Error al crear la cuenta.' });
   }
-
-  sendWelcomeEmail(user).catch((err) => console.warn('Bienvenida no enviada:', err.message));
-
-  try {
-    await sendVerificationEmail(user);
-  } catch (err) {
-    // Si no se pudo enviar el correo, borramos la cuenta pendiente para que pueda reintentar
-    await pool.query('DELETE FROM users WHERE id = $1 AND verified = false', [user.id]).catch(() => {});
-    console.warn('No se pudo enviar verificación:', err.message);
-    return res.status(502).json({ error: 'No pudimos enviar el correo de verificación. Intenta de nuevo más tarde.' });
-  }
-
-  res.status(201).json({
-    success: true,
-    requiresVerification: true,
-    message: 'Te enviamos un correo para verificar tu cuenta. Revisa tu bandeja de entrada y la carpeta de spam.'
-  });
 });
 
-// Enlace del correo: activa la cuenta
 app.get('/api/auth/verify', async (req, res) => {
   const token = String(req.query.token || '');
   if (!/^[a-f0-9]{64}$/.test(token)) {
@@ -359,152 +341,28 @@ app.get('/api/auth/verify', async (req, res) => {
   }
 });
 
-// ========================================================
-// RECUPERAR CONTRASEÑA
-// ========================================================
-const RESET_TTL_MS = 60 * 60 * 1000; // el enlace caduca en 1 hora
-
-async function sendResetEmail(user) {
-  const token = crypto.randomBytes(32).toString('hex');
-  const expires = new Date(Date.now() + RESET_TTL_MS);
-  await pool.query(
-    `UPDATE users SET reset_token_hash = $1, reset_expires_at = $2,
-       reset_sent_at = CURRENT_TIMESTAMP WHERE id = $3`,
-    [hashToken(token), expires, user.id]
-  );
-  const link = `${APP_URL}/api/auth/reset-page?token=${token}`;
-  await sendMail({
-    to: user.email,
-    subject: 'Recupera tu contraseña - Dead Horizon',
-    html: `
-      <div style="background:#111512; color:#e5ede3; padding:20px; font-family:sans-serif;">
-        <h2 style="color:#ffd453;">Cambia tu contraseña, ${escapeHtml(user.username)}</h2>
-        <p>Recibimos una solicitud para cambiar la contraseña de tu cuenta de <b>Dead Horizon</b>.</p>
-        <p><a href="${link}" style="background:#ffd453; color:#111512; padding:12px 18px; text-decoration:none; font-weight:bold; display:inline-block;">CAMBIAR CONTRASEÑA</a></p>
-        <p style="font-size:12px; color:#8a9a88;">El enlace caduca en 1 hora y solo se puede usar una vez. Si no pediste este cambio, ignora este correo.</p>
-      </div>
-    `
-  });
-}
-
-// Pide el enlace. Siempre responde igual, exista o no la cuenta.
-app.post('/api/auth/forgot', async (req, res) => {
-  const generic = { success: true, message: 'Si el correo está registrado, te enviamos un enlace para cambiar la contraseña. Revisa también la carpeta de spam.' };
-  const email = String((req.body || {}).email || '').trim().toLowerCase();
-  if (!email) return res.status(400).json({ error: 'Escribe tu correo.' });
-  if (!requireDB(res)) return;
-  try {
-    const q = await pool.query('SELECT id, email, username, reset_sent_at FROM users WHERE email = $1', [email]);
-    const user = q.rows[0];
-    if (user && MAIL_CONFIGURED) {
-      const sentAt = user.reset_sent_at ? new Date(user.reset_sent_at).getTime() : 0;
-      if (Date.now() - sentAt > RESEND_COOLDOWN_MS) {
-        try { await sendResetEmail(user); }
-        catch (err) { console.warn('Recuperación de contraseña falló:', err.message); }
-      }
-    }
-  } catch (err) {
-    console.warn('Error en recuperación:', err.message);
-  }
-  res.json(generic);
-});
-
-// Página donde el usuario escribe la nueva contraseña
-app.get('/api/auth/reset-page', (req, res) => {
-  const token = String(req.query.token || '');
-  if (!/^[a-f0-9]{64}$/.test(token)) {
-    return verifyPage(res, 400, 'Enlace no válido', 'El enlace para cambiar la contraseña está incompleto o dañado.');
-  }
-  res.send(`<!doctype html>
-<html lang="es"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Nueva contraseña - Dead Horizon</title></head>
-<body style="background:#111512;color:#e5ede3;font-family:sans-serif;padding:30px 20px;max-width:420px;margin:auto;">
-<h2 style="color:#ffd453;">Nueva contraseña</h2>
-<form id="f">
-<input id="p1" type="password" placeholder="Nueva contraseña (mínimo 8)" required minlength="8" style="width:100%;padding:12px;margin:8px 0;box-sizing:border-box;">
-<input id="p2" type="password" placeholder="Repite la contraseña" required minlength="8" style="width:100%;padding:12px;margin:8px 0;box-sizing:border-box;">
-<button type="submit" style="width:100%;padding:14px;background:#ffd453;color:#111512;font-weight:bold;border:0;">GUARDAR CONTRASEÑA</button>
-</form>
-<p id="msg"></p>
-<script>
-var token = "${token}";
-document.getElementById('f').addEventListener('submit', async function (e) {
-  e.preventDefault();
-  var msg = document.getElementById('msg');
-  var p1 = document.getElementById('p1').value;
-  var p2 = document.getElementById('p2').value;
-  if (p1 !== p2) { msg.textContent = 'Las contraseñas no coinciden.'; return; }
-  msg.textContent = 'Guardando...';
-  try {
-    var r = await fetch('/api/auth/reset', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: token, password: p1 }) });
-    var d = await r.json().catch(function () { return {}; });
-    msg.textContent = r.ok ? 'Listo. Ya puedes iniciar sesión en el juego con tu nueva contraseña.' : (d.error || 'No se pudo cambiar la contraseña.');
-  } catch (err) { msg.textContent = 'Error de conexión. Intenta de nuevo.'; }
-});
-</script>
-</body></html>`);
-});
-
-// Guarda la nueva contraseña (un solo uso, caduca en 1 hora)
-app.post('/api/auth/reset', async (req, res) => {
-  const { token, password } = req.body || {};
-  if (!/^[a-f0-9]{64}$/.test(String(token || ''))) return res.status(400).json({ error: 'Enlace no válido.' });
-  if (!password || String(password).length < 8) return res.status(400).json({ error: 'La contraseña debe tener al menos 8 caracteres.' });
-  if (!requireDB(res)) return;
-  try {
-    const hash = await bcrypt.hash(String(password), 10);
-    const r = await pool.query(
-      `UPDATE users SET password_hash = $1, verified = true, reset_token_hash = NULL, reset_expires_at = NULL
-       WHERE reset_token_hash = $2 AND reset_expires_at > CURRENT_TIMESTAMP RETURNING id`,
-      [hash, hashToken(token)]
-    );
-    if (r.rows.length === 0) {
-      return res.status(400).json({ error: 'El enlace caducó o ya se usó. Pide uno nuevo.' });
-    }
-    res.json({ success: true });
-  } catch (err) {
-    res.status(500).json({ error: 'No se pudo cambiar la contraseña.' });
-  }
-});
-
 // Login: exige cuenta verificada; si no lo está, reenvía el correo (con cooldown)
 app.post('/api/auth/login', async (req, res) => {
-  const { email, password } = req.body || {};
-  if (!email || !password) return res.status(400).json({ error: 'Credenciales incompletas' });
+  const body = req.body || {};
+  const ident = String(body.identifier || body.email || body.handle || '').trim();
+  const password = String(body.password || '');
+  if (!ident || !password) return res.status(400).json({ error: 'Escribe tu User o correo y tu contraseña.' });
   if (!requireDB(res)) return;
 
   try {
-    const q = await pool.query('SELECT * FROM users WHERE email = $1', [String(email).trim().toLowerCase()]);
+    const q = await pool.query(
+      'SELECT * FROM users WHERE lower(handle) = lower($1) OR lower(email) = lower($1) LIMIT 1',
+      [ident]
+    );
     const user = q.rows[0];
     if (!user || !user.password_hash) {
-      return res.status(401).json({ error: 'Correo o contraseña incorrectos' });
+      return res.status(401).json({ error: 'User o contraseña incorrectos.' });
     }
-
     const match = await bcrypt.compare(password, user.password_hash);
-    if (!match) return res.status(401).json({ error: 'Correo o contraseña incorrectos' });
+    if (!match) return res.status(401).json({ error: 'User o contraseña incorrectos.' });
 
-    if (!user.verified) {
-      const sentAt = user.verification_sent_at ? new Date(user.verification_sent_at).getTime() : 0;
-      let resent = false;
-      if (Date.now() - sentAt > RESEND_COOLDOWN_MS && MAIL_CONFIGURED) {
-        try {
-          await sendVerificationEmail(user);
-          resent = true;
-        } catch (err) {
-          console.warn('Reenvío de verificación falló:', err.message);
-        }
-      }
-      return res.status(403).json({
-        code: 'EMAIL_NOT_VERIFIED',
-        error: resent
-          ? 'Tu cuenta aún no está verificada. Te reenviamos el correo de verificación.'
-          : 'Tu cuenta aún no está verificada. Revisa tu correo y usa el enlace de verificación.'
-      });
-    }
-
-    const token = jwt.sign({ id: user.id, email: user.email, username: user.username }, JWT_SECRET, { expiresIn: '30d' });
-    res.json({ success: true, token, user: { id: user.id, email: user.email, username: user.username } });
+    const token = jwt.sign({ id: user.id, email: user.email, username: user.username, handle: user.handle }, JWT_SECRET, { expiresIn: '30d' });
+    res.json({ success: true, token, user: { id: user.id, email: user.email, username: user.username, handle: user.handle } });
   } catch (err) {
     res.status(500).json({ error: 'Error en el servidor al iniciar sesión.' });
   }
@@ -622,18 +480,17 @@ app.post('/api/saves/cloud-save', async (req, res) => {
   if (!auth) return;
   const { slot, saveData } = req.body || {};
   if (!saveData) return res.status(400).json({ error: 'Faltan datos de guardado' });
-  const email = auth.email;
 
   try {
     if (process.env.DATABASE_URL) {
       const r = await pool.query(`
         INSERT INTO cloud_saves (user_id, save_slot, save_data)
-        SELECT id, $2, $3 FROM users WHERE email = $1 AND verified = true
+        SELECT id, $2, $3 FROM users WHERE id = $1 AND verified = true
         ON CONFLICT (user_id, save_slot) DO UPDATE SET
           save_data = EXCLUDED.save_data,
           updated_at = CURRENT_TIMESTAMP
         RETURNING user_id
-      `, [String(email).trim().toLowerCase(), slot || 'slot_1', JSON.stringify(saveData)]);
+      `, [auth.id, slot || 'slot_1', JSON.stringify(saveData)]);
       if (r.rowCount === 0) {
         return res.status(403).json({ error: 'La cuenta no existe o no está verificada.' });
       }
