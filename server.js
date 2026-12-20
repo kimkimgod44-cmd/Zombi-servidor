@@ -25,7 +25,7 @@ const VERIFY_TTL_MS = 24 * 60 * 60 * 1000;   // el enlace caduca en 24 h
 const RESEND_COOLDOWN_MS = 60 * 1000;        // no reenviar más de 1 vez por minuto
 
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: '5mb' })); // las partidas guardadas pueden pesar más de 100 KB
 
 // ========================================================
 // 1. BASE DE DATOS GLOBAL: NEON POSTGRESQL (Tablas y Rankings)
@@ -656,6 +656,19 @@ app.get('/api/users/recent', async (req, res) => {
     res.json({ users: r.rows.map((u) => ({ nick: u.username, createdAt: u.created_at })) });
   } catch (err) {
     res.status(500).json({ error: 'No se pudieron cargar las cuentas.' });
+  }
+});
+
+// Descarga todas las partidas en la nube de la cuenta (requiere sesión)
+app.get('/api/saves/cloud-all', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  try {
+    const r = await pool.query('SELECT save_slot, save_data, updated_at FROM cloud_saves WHERE user_id = $1', [auth.id]);
+    res.json({ saves: r.rows.map((x) => ({ slot: x.save_slot, save_data: x.save_data, updated_at: x.updated_at })) });
+  } catch (err) {
+    res.status(500).json({ error: 'No se pudieron cargar las partidas.' });
   }
 });
 
