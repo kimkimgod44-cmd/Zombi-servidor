@@ -90,6 +90,15 @@ async function initDB() {
         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         PRIMARY KEY(user_id, save_slot)
       );
+
+      CREATE TABLE IF NOT EXISTS direct_messages (
+        id SERIAL PRIMARY KEY,
+        from_name VARCHAR(40) NOT NULL,
+        to_name VARCHAR(40) NOT NULL,
+        text VARCHAR(300) NOT NULL,
+        created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS dm_from_to_idx ON direct_messages (lower(from_name), lower(to_name));
     `);
     console.log('Tablas sincronizadas en Neon PostgreSQL (incluye verificación de cuentas).');
   } catch (err) {
@@ -542,6 +551,7 @@ const wss = new WebSocketServer({ server });
 const clients = new Map();   // ws -> { id, username, room }
 const rooms = new Map();     // code -> { code, host, members: Set<ws>, createdAt }
 const MAX_ROOM = 8;
+const globalHistory = []; // últimos 50 mensajes del chat global
 
 function roomCode() {
   const chars = PLAYER_ID_ALPHABET;
@@ -606,14 +616,80 @@ wss.on('connection', (ws) => {
   clients.set(ws, { id, username: 'Superviviente', room: null, x: 0, y: 0, z: 16, yaw: 0 });
   sendTo(ws, { type: 'init', selfId: id, players: [] });
 
-  ws.on('message', (message) => {
+  ws.on('message', async (message) => {
     let msg;
     try { msg = JSON.parse(message); } catch (e) { return; }
     const me = clients.get(ws);
     if (!me) return;
 
     if (msg.type === 'join') {
-      me.username = String(msg.username || 'Superviviente').slice(0, 20);
+      let name = String(msg.username || 'Superviviente').slice(0, 20);
+      if (msg.token) {
+        try {
+          const payload = jwt.verify(String(msg.token), JWT_SECRET);
+          name = String(payload.username || name).slice(0, 20);
+          me.accountId = payload.id;
+        } catch (e) { /* token no válido: sigue como invitado */ }
+      }
+      me.username = name;
+      sendTo(ws, { type: 'global_history', messages: globalHistory });
+      return;
+    }
+
+    // ---------- chat global ----------
+    if (msg.type === 'global_chat') {
+      const text = String(msg.text || '').trim().slice(0, 200);
+      if (!text) return;
+      const entry = { username: me.username, text, ts: Date.now() };
+      globalHistory.push(entry);
+      if (globalHistory.length > 50) globalHistory.shift();
+      const payload = JSON.stringify({ type: 'global_chat', ...entry });
+      for (const w of clients.keys()) {
+        if (w.readyState === WebSocket.OPEN) w.send(payload);
+      }
+      return;
+    }
+
+    // ---------- mensajes privados (guardados; notifican si está conectado) ----------
+    if (msg.type === 'dm') {
+      const to = String(msg.to || '').trim();
+      const text = String(msg.text || '').trim().slice(0, 300);
+      if (!to || !text) return;
+      if (to.toLowerCase() === me.username.toLowerCase()) return sendTo(ws, { type: 'dm_error', error: 'No puedes escribirte a ti mismo.' });
+      try {
+        if (process.env.DATABASE_URL) {
+          await pool.query('INSERT INTO direct_messages (from_name, to_name, text) VALUES ($1, $2, $3)', [me.username, to, text]);
+        }
+      } catch (err) {
+        return sendTo(ws, { type: 'dm_error', error: 'No se pudo guardar el mensaje.' });
+      }
+      const entry = { type: 'dm', from: me.username, to, text, ts: Date.now() };
+      let delivered = false;
+      for (const [w, c] of clients) {
+        if (c.username.toLowerCase() === to.toLowerCase() && w.readyState === WebSocket.OPEN) {
+          w.send(JSON.stringify(entry));
+          delivered = true;
+        }
+      }
+      sendTo(ws, { ...entry, delivered });
+      return;
+    }
+
+    if (msg.type === 'dm_history') {
+      const other = String(msg.with || '').trim();
+      if (!other || !process.env.DATABASE_URL) return sendTo(ws, { type: 'dm_history', with: other, messages: [] });
+      try {
+        const r = await pool.query(
+          `SELECT from_name, to_name, text, created_at FROM direct_messages
+           WHERE (lower(from_name) = lower($1) AND lower(to_name) = lower($2))
+              OR (lower(from_name) = lower($2) AND lower(to_name) = lower($1))
+           ORDER BY created_at DESC LIMIT 50`,
+          [me.username, other]
+        );
+        sendTo(ws, { type: 'dm_history', with: other, messages: r.rows.reverse().map((x) => ({ from: x.from_name, to: x.to_name, text: x.text, ts: new Date(x.created_at).getTime() })) });
+      } catch (err) {
+        sendTo(ws, { type: 'dm_error', error: 'No se pudo cargar la conversación.' });
+      }
       return;
     }
 
