@@ -496,11 +496,7 @@ app.get('/api/leaderboard', async (req, res) => {
       const q = await pool.query('SELECT username, kills, wave_reached, survived_time FROM global_leaderboard ORDER BY kills DESC LIMIT 25');
       return res.json({ leaderboard: q.rows });
     }
-    res.json({ leaderboard: [
-      { username: "Cazador_21", kills: 142, wave_reached: 12, survived_time: 1840 },
-      { username: "Ren_Fighter", kills: 118, wave_reached: 9, survived_time: 1420 },
-      { username: "Aoi_Survivor", kills: 96, wave_reached: 8, survived_time: 1210 }
-    ]});
+    res.json({ leaderboard: [] });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
