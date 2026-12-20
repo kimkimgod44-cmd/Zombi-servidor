@@ -57,6 +57,9 @@ async function initDB() {
       ALTER TABLE users ADD COLUMN IF NOT EXISTS verification_token_hash VARCHAR(64);
       ALTER TABLE users ADD COLUMN IF NOT EXISTS verification_expires_at TIMESTAMPTZ;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS verification_sent_at TIMESTAMPTZ;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_token_hash VARCHAR(64);
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_expires_at TIMESTAMPTZ;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_sent_at TIMESTAMPTZ;
 
       CREATE TABLE IF NOT EXISTS global_leaderboard (
         user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
@@ -263,6 +266,115 @@ app.get('/api/auth/verify', async (req, res) => {
     verifyPage(res, 200, '¡Cuenta verificada!', `Bienvenido, ${r.rows[0].username}. Ya puedes iniciar sesión en el juego.`);
   } catch (err) {
     verifyPage(res, 500, 'Error', 'No se pudo verificar la cuenta. Intenta de nuevo.');
+  }
+});
+
+// ========================================================
+// RECUPERAR CONTRASEÑA
+// ========================================================
+const RESET_TTL_MS = 60 * 60 * 1000; // el enlace caduca en 1 hora
+
+async function sendResetEmail(user) {
+  const token = crypto.randomBytes(32).toString('hex');
+  const expires = new Date(Date.now() + RESET_TTL_MS);
+  await pool.query(
+    `UPDATE users SET reset_token_hash = $1, reset_expires_at = $2,
+       reset_sent_at = CURRENT_TIMESTAMP WHERE id = $3`,
+    [hashToken(token), expires, user.id]
+  );
+  const link = `${APP_URL}/api/auth/reset-page?token=${token}`;
+  await sendMail({
+    to: user.email,
+    subject: 'Recupera tu contraseña - Dead Horizon',
+    html: `
+      <div style="background:#111512; color:#e5ede3; padding:20px; font-family:sans-serif;">
+        <h2 style="color:#ffd453;">Cambia tu contraseña, ${escapeHtml(user.username)}</h2>
+        <p>Recibimos una solicitud para cambiar la contraseña de tu cuenta de <b>Dead Horizon</b>.</p>
+        <p><a href="${link}" style="background:#ffd453; color:#111512; padding:12px 18px; text-decoration:none; font-weight:bold; display:inline-block;">CAMBIAR CONTRASEÑA</a></p>
+        <p style="font-size:12px; color:#8a9a88;">El enlace caduca en 1 hora y solo se puede usar una vez. Si no pediste este cambio, ignora este correo.</p>
+      </div>
+    `
+  });
+}
+
+// Pide el enlace. Siempre responde igual, exista o no la cuenta.
+app.post('/api/auth/forgot', async (req, res) => {
+  const generic = { success: true, message: 'Si el correo está registrado, te enviamos un enlace para cambiar la contraseña. Revisa también la carpeta de spam.' };
+  const email = String((req.body || {}).email || '').trim().toLowerCase();
+  if (!email) return res.status(400).json({ error: 'Escribe tu correo.' });
+  if (!requireDB(res)) return;
+  try {
+    const q = await pool.query('SELECT id, email, username, reset_sent_at FROM users WHERE email = $1', [email]);
+    const user = q.rows[0];
+    if (user && MAIL_CONFIGURED) {
+      const sentAt = user.reset_sent_at ? new Date(user.reset_sent_at).getTime() : 0;
+      if (Date.now() - sentAt > RESEND_COOLDOWN_MS) {
+        try { await sendResetEmail(user); }
+        catch (err) { console.warn('Recuperación de contraseña falló:', err.message); }
+      }
+    }
+  } catch (err) {
+    console.warn('Error en recuperación:', err.message);
+  }
+  res.json(generic);
+});
+
+// Página donde el usuario escribe la nueva contraseña
+app.get('/api/auth/reset-page', (req, res) => {
+  const token = String(req.query.token || '');
+  if (!/^[a-f0-9]{64}$/.test(token)) {
+    return verifyPage(res, 400, 'Enlace no válido', 'El enlace para cambiar la contraseña está incompleto o dañado.');
+  }
+  res.send(`<!doctype html>
+<html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Nueva contraseña - Dead Horizon</title></head>
+<body style="background:#111512;color:#e5ede3;font-family:sans-serif;padding:30px 20px;max-width:420px;margin:auto;">
+<h2 style="color:#ffd453;">Nueva contraseña</h2>
+<form id="f">
+<input id="p1" type="password" placeholder="Nueva contraseña (mínimo 8)" required minlength="8" style="width:100%;padding:12px;margin:8px 0;box-sizing:border-box;">
+<input id="p2" type="password" placeholder="Repite la contraseña" required minlength="8" style="width:100%;padding:12px;margin:8px 0;box-sizing:border-box;">
+<button type="submit" style="width:100%;padding:14px;background:#ffd453;color:#111512;font-weight:bold;border:0;">GUARDAR CONTRASEÑA</button>
+</form>
+<p id="msg"></p>
+<script>
+var token = "${token}";
+document.getElementById('f').addEventListener('submit', async function (e) {
+  e.preventDefault();
+  var msg = document.getElementById('msg');
+  var p1 = document.getElementById('p1').value;
+  var p2 = document.getElementById('p2').value;
+  if (p1 !== p2) { msg.textContent = 'Las contraseñas no coinciden.'; return; }
+  msg.textContent = 'Guardando...';
+  try {
+    var r = await fetch('/api/auth/reset', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: token, password: p1 }) });
+    var d = await r.json().catch(function () { return {}; });
+    msg.textContent = r.ok ? 'Listo. Ya puedes iniciar sesión en el juego con tu nueva contraseña.' : (d.error || 'No se pudo cambiar la contraseña.');
+  } catch (err) { msg.textContent = 'Error de conexión. Intenta de nuevo.'; }
+});
+</script>
+</body></html>`);
+});
+
+// Guarda la nueva contraseña (un solo uso, caduca en 1 hora)
+app.post('/api/auth/reset', async (req, res) => {
+  const { token, password } = req.body || {};
+  if (!/^[a-f0-9]{64}$/.test(String(token || ''))) return res.status(400).json({ error: 'Enlace no válido.' });
+  if (!password || String(password).length < 8) return res.status(400).json({ error: 'La contraseña debe tener al menos 8 caracteres.' });
+  if (!requireDB(res)) return;
+  try {
+    const hash = await bcrypt.hash(String(password), 10);
+    const r = await pool.query(
+      `UPDATE users SET password_hash = $1, verified = true, reset_token_hash = NULL, reset_expires_at = NULL
+       WHERE reset_token_hash = $2 AND reset_expires_at > CURRENT_TIMESTAMP RETURNING id`,
+      [hash, hashToken(token)]
+    );
+    if (r.rows.length === 0) {
+      return res.status(400).json({ error: 'El enlace caducó o ya se usó. Pide uno nuevo.' });
+    }
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: 'No se pudo cambiar la contraseña.' });
   }
 });
 
