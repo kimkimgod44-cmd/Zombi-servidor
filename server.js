@@ -577,6 +577,12 @@ function broadcastRoom(room, data, exclude = null) {
   }
 }
 
+function broadcastRoomUpdate(room) {
+  const names = roomMembers(room).map((p) => p.username);
+  const hostMe = roomMembers(room).find((p) => p.id === room.host);
+  broadcastRoom(room, { type: 'room_update', code: room.code, host: hostMe ? hostMe.username : '', players: names });
+}
+
 function leaveRoom(ws) {
   const me = clients.get(ws);
   if (!me || !me.room) return;
@@ -592,6 +598,7 @@ function leaveRoom(ws) {
       room.host = next ? next.id : room.host;
     }
     broadcastRoom(room, { type: 'player_left', id: me.id });
+    broadcastRoomUpdate(room);
   }
 }
 
@@ -609,6 +616,7 @@ function joinRoom(ws, room) {
   sendTo(ws, { type: 'room_joined', code: room.code, host: hostMe ? hostMe.username : me.username, players: players.map((p) => p.username), selfId: me.id });
   sendTo(ws, { type: 'init', selfId: me.id, players: players.filter((p) => p.id !== me.id) });
   broadcastRoom(room, { type: 'player_joined', player: { id: me.id, username: me.username, x: 0, y: 0, z: 16, yaw: 0, action: 'idle', health: 100 } }, ws);
+  broadcastRoomUpdate(room);
 }
 
 wss.on('connection', (ws) => {
