@@ -60,6 +60,7 @@ async function initDB() {
       ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_token_hash VARCHAR(64);
       ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_expires_at TIMESTAMPTZ;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_sent_at TIMESTAMPTZ;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS player_id VARCHAR(20) UNIQUE;
 
       CREATE TABLE IF NOT EXISTS global_leaderboard (
         user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
@@ -198,6 +199,56 @@ function verifyPage(res, status, title, message) {
 // 4. RUTAS REST: AUTENTICACIÓN, GITHUB, RANKINGS, CLANES
 // ========================================================
 
+const PLAYER_ID_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const PLAYER_ID_RE = /^CX-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}$/;
+function newPlayerId() {
+  const b = crypto.randomBytes(8);
+  const chars = Array.from(b, (x) => PLAYER_ID_ALPHABET[x % PLAYER_ID_ALPHABET.length]).join('');
+  return `CX-${chars.slice(0, 4)}-${chars.slice(4)}`;
+}
+
+const WELCOME_BG = 'https://kimkimgod44-cmd.github.io/dead-horizon/assets/bienvenida.jpg';
+const WHATSAPP_CANAL = 'https://whatsapp.com/channel/0029VbDDvAt1XquedSsO4w21';
+
+async function sendWelcomeEmail(user) {
+  const nick = escapeHtml(user.username);
+  const id = escapeHtml(user.player_id);
+  const html = `
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#0b0b0d;">
+  <tr>
+    <td align="center" background="${WELCOME_BG}" style="background-color:#120406;background-image:url('${WELCOME_BG}');background-size:cover;background-position:center top;padding:0;">
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:600px;">
+        <tr>
+          <td style="padding:70px 26px 26px 26px;background-color:rgba(0,0,0,0.55);font-family:Arial,Helvetica,sans-serif;color:#f2f2f2;">
+            <h1 style="margin:0 0 14px 0;font-size:24px;line-height:30px;color:#ffffff;text-transform:uppercase;letter-spacing:1px;">¡Bienvenido al apocalipsis, ${nick}!</h1>
+            <p style="margin:0 0 14px 0;font-size:15px;line-height:22px;color:#e8e8e8;">Tu registro quedó listo. La ciudad cayó en 72 horas y cada superviviente cuenta.</p>
+            <p style="margin:0 0 6px 0;font-size:15px;line-height:22px;color:#e8e8e8;">Tu ID de jugador:</p>
+            <p style="margin:0 0 14px 0;font-size:22px;line-height:28px;font-family:'Courier New',monospace;color:#ff3b4e;font-weight:bold;letter-spacing:2px;">${id}</p>
+            <p style="margin:0 0 14px 0;font-size:15px;line-height:22px;color:#e8e8e8;">Es único y permanente: nadie más lo tendrá y no se puede cambiar. Compártelo con tus amigos para que te agreguen.</p>
+            <p style="margin:0 0 18px 0;font-size:15px;line-height:22px;color:#e8e8e8;">Tu nombre y tu apodo también son únicos. Puedes cambiarlos cuando quieras en Perfil.</p>
+            <p style="margin:0 0 8px 0;font-size:16px;line-height:22px;color:#ffffff;font-weight:bold;">Primeros pasos:</p>
+            <ol style="margin:0 0 20px 0;padding-left:20px;font-size:15px;line-height:23px;color:#e8e8e8;">
+              <li>Revisa tu correo y verifica tu cuenta para guardar tu progreso en la nube.</li>
+              <li>Elige tu calidad gráfica y tu personaje.</li>
+              <li>Reúne suministros, repara un vehículo y llega al punto de extracción antes del anochecer.</li>
+              <li>Cada baja, cada día sobrevivido y cada extracción suben tu rango. Empiezas como Novato.</li>
+            </ol>
+            <p style="margin:0 0 22px 0;font-size:15px;line-height:22px;color:#e8e8e8;">📢 <b>Canal oficial y actualizaciones:</b><br><a href="${WHATSAPP_CANAL}" style="color:#ff3b4e;">${WHATSAPP_CANAL}</a></p>
+            <p style="margin:0 0 6px 0;font-size:16px;line-height:22px;color:#ffffff;font-weight:bold;">Buena suerte. La vas a necesitar.</p>
+            <p style="margin:0;font-size:12px;line-height:18px;color:#9a9a9a;letter-spacing:1px;">CLONE XIT · APOCALYPSE ZERO</p>
+          </td>
+        </tr>
+      </table>
+    </td>
+  </tr>
+</table>`;
+  await sendMail({
+    to: user.email,
+    subject: '¡Bienvenido al apocalipsis! - Dead Horizon',
+    html
+  });
+}
+
 // Registro con Gmail: crea la cuenta NO verificada y envía el correo
 app.post('/api/auth/register', async (req, res) => {
   const { email, password, username } = req.body || {};
@@ -213,20 +264,36 @@ app.post('/api/auth/register', async (req, res) => {
   }
 
   const cleanEmail = String(email).trim().toLowerCase();
+  const givenId = typeof req.body.playerId === 'string' && PLAYER_ID_RE.test(req.body.playerId) ? req.body.playerId : null;
   let user;
   try {
     const hash = await bcrypt.hash(password, 10);
-    const q = await pool.query(
-      'INSERT INTO users (email, password_hash, username, verified) VALUES ($1, $2, $3, false) RETURNING id, email, username',
-      [cleanEmail, hash, String(username).trim()]
-    );
-    user = q.rows[0];
+    let pid = givenId || newPlayerId();
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        const q = await pool.query(
+          'INSERT INTO users (email, password_hash, username, verified, player_id) VALUES ($1, $2, $3, false, $4) RETURNING id, email, username, player_id',
+          [cleanEmail, hash, String(username).trim(), pid]
+        );
+        user = q.rows[0];
+        break;
+      } catch (err) {
+        if (err.code === '23505' && String(err.constraint || '').includes('player_id')) {
+          pid = newPlayerId(); // el ID ya lo tiene otra cuenta: generamos uno nuevo
+          continue;
+        }
+        throw err;
+      }
+    }
+    if (!user) return res.status(500).json({ error: 'No se pudo asignar un ID de jugador. Intenta de nuevo.' });
   } catch (err) {
     if (err.code === '23505') {
       return res.status(409).json({ error: 'Ese correo ya tiene una cuenta. Inicia sesión.' });
     }
     return res.status(500).json({ error: 'Error al crear la cuenta.' });
   }
+
+  sendWelcomeEmail(user).catch((err) => console.warn('Bienvenida no enviada:', err.message));
 
   try {
     await sendVerificationEmail(user);
