@@ -538,6 +538,11 @@ app.get('/api/saves/cloud-all', async (req, res) => {
   }
 });
 
+app.get('/api/verified', (req, res) => {
+  const nicks = String(process.env.VERIFIED_NICKS || '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
+  res.json({ ids: [], nicks });
+});
+
 app.get('/api/health', (req, res) => {
   res.json({ status: 'online', game: 'Dead Horizon Multiplayer Server', time: new Date() });
 });
@@ -682,6 +687,7 @@ wss.on('connection', (ws) => {
         } catch (e) { /* token no válido: sigue como invitado */ }
       }
       me.username = name;
+      me.avatar = String(msg.avatar || '').slice(0, 16);
       sendTo(ws, { type: 'global_history', messages: globalHistory });
       return;
     }
@@ -690,7 +696,7 @@ wss.on('connection', (ws) => {
     if (msg.type === 'global_chat') {
       const text = String(msg.text || '').trim().slice(0, 200);
       if (!text) return;
-      const entry = { username: me.username, text, ts: Date.now() };
+      const entry = { username: me.username, avatar: me.avatar, text, ts: Date.now() };
       globalHistory.push(entry);
       if (globalHistory.length > 50) globalHistory.shift();
       const payload = JSON.stringify({ type: 'global_chat', ...entry });
@@ -713,7 +719,7 @@ wss.on('connection', (ws) => {
       } catch (err) {
         return sendTo(ws, { type: 'dm_error', error: 'No se pudo guardar el mensaje.' });
       }
-      const entry = { type: 'dm', from: me.username, to, text, ts: Date.now() };
+      const entry = { type: 'dm', from: me.username, avatar: me.avatar, to, text, ts: Date.now() };
       let delivered = false;
       for (const [w, c] of clients) {
         if (c.username.toLowerCase() === to.toLowerCase() && w.readyState === WebSocket.OPEN) {
@@ -852,10 +858,29 @@ wss.on('connection', (ws) => {
       return;
     }
 
+    // Revivir compañeros caídos
+    if (msg.type === 'set_profile') {
+      me.avatar = String(msg.avatar || '').slice(0, 16);
+      return;
+    }
+    if (msg.type === 'revive_downed' || msg.type === 'revive_up') {
+      broadcastRoom(room, { type: msg.type, id: me.id, username: me.username, x: Number(msg.x) || 0, z: Number(msg.z) || 0 }, ws);
+      return;
+    }
+    if (msg.type === 'revive_do') {
+      const target = roomMembers(room).find((p) => p.username === String(msg.target || ''));
+      if (!target) return;
+      for (const w of room.members) {
+        if (clients.get(w) === target) sendTo(w, { type: 'revive_do', by: me.username });
+      }
+      broadcastRoom(room, { type: 'revive_up', id: target.id, username: target.username }, ws);
+      return;
+    }
+
     if (msg.type === 'chat') {
       const text = String(msg.text || '').trim().slice(0, 120);
       if (!text) return;
-      broadcastRoom(room, { type: 'chat_msg', id: me.id, username: me.username, text });
+      broadcastRoom(room, { type: 'chat_msg', id: me.id, username: me.username, avatar: me.avatar, text });
       return;
     }
   });
