@@ -549,7 +549,8 @@ app.get('/api/health', (req, res) => {
 // ========================================================
 const wss = new WebSocketServer({ server });
 const clients = new Map();   // ws -> { id, username, room }
-const rooms = new Map();     // code -> { code, host, members: Set<ws>, createdAt }
+const rooms = new Map();     // code -> { code, host, members: Set<ws>, spectators: Set<ws>, watchers: Set<ws>, started, createdAt }
+const MAX_SPECTATORS = 10;
 const MAX_ROOM = 8;
 const globalHistory = []; // últimos 50 mensajes del chat global
 
@@ -590,20 +591,58 @@ function leaveRoom(ws) {
   me.room = null;
   if (!room) return;
   room.members.delete(ws);
+  room.watchers.delete(ws);
   if (room.members.size === 0) {
+    for (const w of Array.from(room.spectators)) {
+      const c = clients.get(w);
+      if (c) c.spectating = null;
+      sendTo(w, { type: 'spectate_ended', reason: 'room_closed' });
+    }
+    room.spectators.clear();
     rooms.delete(room.code);
   } else {
+    updateZombieStream(room);
     if (room.host === me.id) {
       const next = clients.get(room.members.values().next().value);
       room.host = next ? next.id : room.host;
     }
     broadcastRoom(room, { type: 'player_left', id: me.id });
+    sendSpectators(room, { type: 'player_left', id: me.id });
     broadcastRoomUpdate(room);
   }
 }
 
 function roomPlayers(room) {
-  return roomMembers(room).map((p) => ({ id: p.id, username: p.username, x: p.x || 0, y: p.y || 0, z: p.z || 16, yaw: p.yaw || 0, action: 'idle', health: 100 }));
+  return roomMembers(room).map((p) => ({ id: p.id, username: p.username, x: p.x || 0, y: p.y || 0, z: p.z || 16, yaw: p.yaw || 0, action: 'idle', health: typeof p.health === 'number' ? p.health : 100 }));
+}
+
+// ---------- modo espectador ----------
+// spectators: cuentas que ven la partida desde fuera (no cuentan como jugadores).
+// watchers: quienes necesitan ver los infectados del otro jugador (espectadores y jugadores caídos).
+function sendSpectators(room, data) {
+  if (!room || !room.spectators || room.spectators.size === 0) return;
+  const payload = JSON.stringify(data);
+  for (const w of room.spectators) if (w.readyState === WebSocket.OPEN) w.send(payload);
+}
+
+function updateZombieStream(room) {
+  const on = room.watchers.size > 0;
+  if (room._stream === on) return;
+  room._stream = on;
+  broadcastRoom(room, { type: 'spec_stream', on });
+}
+
+function stopSpectating(ws, reason = 'stop', notify = true) {
+  const me = clients.get(ws);
+  if (!me || !me.spectating) return;
+  const room = rooms.get(me.spectating);
+  me.spectating = null;
+  if (room) {
+    room.spectators.delete(ws);
+    room.watchers.delete(ws);
+    updateZombieStream(room);
+  }
+  if (notify) sendTo(ws, { type: 'spectate_ended', reason });
 }
 
 function joinRoom(ws, room) {
@@ -615,13 +654,16 @@ function joinRoom(ws, room) {
   const hostMe = roomMembers(room).find((p) => p.id === room.host);
   sendTo(ws, { type: 'room_joined', code: room.code, host: hostMe ? hostMe.username : me.username, players: players.map((p) => p.username), selfId: me.id });
   sendTo(ws, { type: 'init', selfId: me.id, players: players.filter((p) => p.id !== me.id) });
-  broadcastRoom(room, { type: 'player_joined', player: { id: me.id, username: me.username, x: 0, y: 0, z: 16, yaw: 0, action: 'idle', health: 100 } }, ws);
+  const joinedPayload = { type: 'player_joined', player: { id: me.id, username: me.username, x: 0, y: 0, z: 16, yaw: 0, action: 'idle', health: 100 } };
+  broadcastRoom(room, joinedPayload, ws);
+  sendSpectators(room, joinedPayload);
+  if (room.watchers.size > 0) sendTo(ws, { type: 'spec_stream', on: true });
   broadcastRoomUpdate(room);
 }
 
 wss.on('connection', (ws) => {
   const id = 'p_' + crypto.randomBytes(4).toString('hex');
-  clients.set(ws, { id, username: 'Superviviente', room: null, x: 0, y: 0, z: 16, yaw: 0 });
+  clients.set(ws, { id, username: 'Superviviente', room: null, friends: new Set(), x: 0, y: 0, z: 16, yaw: 0 });
   sendTo(ws, { type: 'init', selfId: id, players: [] });
 
   ws.on('message', async (message) => {
@@ -710,7 +752,7 @@ wss.on('connection', (ws) => {
     }
 
     if (msg.type === 'room_create') {
-      const room = { code: roomCode(), host: me.id, members: new Set(), createdAt: Date.now() };
+      const room = { code: roomCode(), host: me.id, members: new Set(), spectators: new Set(), watchers: new Set(), started: false, createdAt: Date.now() };
       rooms.set(room.code, room);
       joinRoom(ws, room);
       return;
@@ -731,18 +773,77 @@ wss.on('connection', (ws) => {
       return;
     }
 
+    // ---------- ver la partida de un amigo en vivo ----------
+    // Lista de amigos del jugador (solo nombres): sirve para decidir quién puede verle la partida
+    if (msg.type === 'set_friends') {
+      const names = Array.isArray(msg.names) ? msg.names : [];
+      me.friends = new Set(names.slice(0, 300).map((n) => String(n || '').trim().toLowerCase()).filter(Boolean));
+      return;
+    }
+
+    if (msg.type === 'spectate_friend') {
+      const wanted = String(msg.target || '').trim().toLowerCase();
+      if (!wanted) return;
+      if (wanted === me.username.toLowerCase()) return sendTo(ws, { type: 'spectate_error', error: 'No puedes verte a ti mismo.' });
+      let target = null; let targetWs = null;
+      for (const [w, c] of clients) {
+        if (w !== ws && c.username.toLowerCase() === wanted && c.room) { target = c; targetWs = w; break; }
+      }
+      const troom = target ? rooms.get(target.room) : null;
+      if (!troom) return sendTo(ws, { type: 'spectate_error', error: 'Ese jugador no está en una partida ahora.' });
+      // Regla: solo puedes ver la partida de quien te tiene como amigo
+      if (!target.friends || !target.friends.has(me.username.toLowerCase())) {
+        return sendTo(ws, { type: 'spectate_error', error: 'Solo puedes ver la partida de jugadores que te tienen como amigo.' });
+      }
+      if (!troom.started) return sendTo(ws, { type: 'spectate_error', error: 'Su partida todavía no empezó.' });
+      if (troom.spectators.size >= MAX_SPECTATORS) return sendTo(ws, { type: 'spectate_error', error: 'Ya hay demasiados espectadores en esa partida.' });
+      stopSpectating(ws, 'switch', false);
+      leaveRoom(ws);
+      troom.spectators.add(ws);
+      troom.watchers.add(ws);
+      me.spectating = troom.code;
+      sendTo(ws, { type: 'spectate_started', code: troom.code, target: target.username, targetId: target.id, players: roomPlayers(troom) });
+      sendTo(targetWs, { type: 'spectated_by', username: me.username });
+      updateZombieStream(troom);
+      return;
+    }
+
+    if (msg.type === 'spectate_stop') {
+      stopSpectating(ws, 'stop');
+      return;
+    }
+
     const room = me.room ? rooms.get(me.room) : null;
     if (!room) return; // sin sala no hay sincronización
 
+    // Un jugador caído pide ver los infectados del compañero al que observa
+    if (msg.type === 'spec_watch') {
+      if (msg.on) room.watchers.add(ws); else room.watchers.delete(ws);
+      updateZombieStream(room);
+      return;
+    }
+
+    // Instantánea de infectados cercanos (solo se reenvía a quien la pidió)
+    if (msg.type === 'spec_zombies') {
+      if (!room.watchers.size || !Array.isArray(msg.z)) return;
+      const payload = JSON.stringify({ type: 'spec_zombies', id: me.id, z: msg.z.slice(0, 40) });
+      for (const w of room.watchers) if (w !== ws && w.readyState === WebSocket.OPEN) w.send(payload);
+      return;
+    }
+
     // Iniciar partida: avisa a todos los de la sala (aunque sea un solo jugador)
     if (msg.type === 'room_start') {
+      room.started = true;
       broadcastRoom(room, { type: 'room_started', code: room.code, by: me.username, members: roomMembers(room).map((p) => p.username) });
       return;
     }
 
     if (msg.type === 'move') {
       me.x = msg.x; me.y = msg.y; me.z = msg.z; me.yaw = msg.yaw;
-      broadcastRoom(room, { type: 'player_moved', id: me.id, x: msg.x, y: msg.y, z: msg.z, yaw: msg.yaw, action: msg.action, health: msg.health }, ws);
+      if (typeof msg.health === 'number') me.health = msg.health;
+      const movedPayload = { type: 'player_moved', id: me.id, x: msg.x, y: msg.y, z: msg.z, yaw: msg.yaw, action: msg.action, health: msg.health };
+      broadcastRoom(room, movedPayload, ws);
+      sendSpectators(room, movedPayload);
       return;
     }
 
@@ -760,6 +861,7 @@ wss.on('connection', (ws) => {
   });
 
   ws.on('close', () => {
+    stopSpectating(ws, 'close', false);
     leaveRoom(ws);
     clients.delete(ws);
   });
