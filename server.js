@@ -99,6 +99,13 @@ async function initDB() {
         created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
       );
       CREATE INDEX IF NOT EXISTS dm_from_to_idx ON direct_messages (lower(from_name), lower(to_name));
+      CREATE TABLE IF NOT EXISTS identity_claims (
+        player_id VARCHAR(20) NOT NULL,
+        field VARCHAR(10) NOT NULL,
+        value VARCHAR(40) NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS identity_claims_uq ON identity_claims (field, lower(value));
+      CREATE INDEX IF NOT EXISTS identity_claims_player ON identity_claims (player_id);
     `);
     console.log('Tablas sincronizadas en Neon PostgreSQL (incluye verificación de cuentas).');
   } catch (err) {
@@ -541,6 +548,52 @@ app.get('/api/saves/cloud-all', async (req, res) => {
 app.get('/api/verified', (req, res) => {
   const nicks = String(process.env.VERIFIED_NICKS || '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
   res.json({ ids: [], nicks });
+});
+
+// Disponibilidad de un nombre ("name") o apodo ("nick") para un jugador
+app.get('/api/identity/check', async (req, res) => {
+  const field = String(req.query.field || '');
+  const value = String(req.query.value || '').trim();
+  const id = String(req.query.id || '');
+  if (!['name', 'nick'].includes(field) || !value) return res.json({ available: false });
+  if (!process.env.DATABASE_URL) return res.json({ available: true });
+  try {
+    const claim = await pool.query(
+      'SELECT player_id FROM identity_claims WHERE field = $1 AND lower(value) = lower($2) LIMIT 1',
+      [field, value]
+    );
+    if (claim.rows.length && claim.rows[0].player_id !== id) return res.json({ available: false });
+    if (field === 'nick') {
+      const acc = await pool.query('SELECT 1 FROM users WHERE lower(username) = lower($1) LIMIT 1', [value]);
+      if (acc.rows.length) return res.json({ available: false });
+    }
+    res.json({ available: true });
+  } catch (err) {
+    res.status(500).json({ available: false });
+  }
+});
+
+// Reclama el nombre y el apodo de un jugador (reemplaza los anteriores de ese jugador)
+app.post('/api/identity/claim', async (req, res) => {
+  const body = req.body || {};
+  const id = String(body.id || '').trim();
+  if (!id || !process.env.DATABASE_URL) return res.json({ success: true });
+  try {
+    await pool.query('DELETE FROM identity_claims WHERE player_id = $1', [id]);
+    for (const field of ['name', 'nick']) {
+      const value = String(body[field] || '').trim();
+      if (!value) continue;
+      const taken = await pool.query(
+        'SELECT 1 FROM identity_claims WHERE field = $1 AND lower(value) = lower($2) LIMIT 1',
+        [field, value]
+      );
+      if (taken.rows.length) continue;
+      await pool.query('INSERT INTO identity_claims (player_id, field, value) VALUES ($1, $2, $3)', [id, field, value]);
+    }
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ success: false });
+  }
 });
 
 app.get('/api/health', (req, res) => {
