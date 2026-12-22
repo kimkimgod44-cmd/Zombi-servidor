@@ -106,6 +106,29 @@ async function initDB() {
       );
       CREATE UNIQUE INDEX IF NOT EXISTS identity_claims_uq ON identity_claims (field, lower(value));
       CREATE INDEX IF NOT EXISTS identity_claims_player ON identity_claims (player_id);
+      CREATE TABLE IF NOT EXISTS clans (
+        id SERIAL PRIMARY KEY,
+        name VARCHAR(40) UNIQUE NOT NULL,
+        tag VARCHAR(6) UNIQUE NOT NULL,
+        leader_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        level INTEGER DEFAULT 1,
+        max_members INTEGER DEFAULT 10,
+        buff VARCHAR(80) DEFAULT '+5% XP en equipo',
+        description VARCHAR(160) DEFAULT '',
+        created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE TABLE IF NOT EXISTS clan_members (
+        user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        clan_id INTEGER REFERENCES clans(id) ON DELETE CASCADE,
+        joined_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE TABLE IF NOT EXISTS user_data (
+        user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+        data_key VARCHAR(80) NOT NULL,
+        value JSONB NOT NULL,
+        updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (user_id, data_key)
+      );
       CREATE TABLE IF NOT EXISTS friend_requests (
         id SERIAL PRIMARY KEY,
         from_name VARCHAR(40) NOT NULL,
@@ -735,6 +758,175 @@ app.post('/api/friends/request', async (req, res) => {
   }
 });
 
+// ========================================================
+// CLANES (tabla real). Un jugador solo puede estar en un clan.
+// ========================================================
+const CLAN_KEYS_OK = /^[A-Za-z0-9_ -]{3,40}$/;
+const CLAN_TAG_OK = /^[A-Za-z0-9]{2,6}$/;
+
+app.get('/api/clans', async (req, res) => {
+  if (!requireDB(res)) return;
+  try {
+    const r = await pool.query(`
+      SELECT c.id, c.name, c.tag, c.level, c.max_members AS max, c.buff, c.description AS desc,
+             (SELECT COUNT(*) FROM clan_members m WHERE m.clan_id = c.id)::int AS count,
+             COALESCE((SELECT array_agg(u.username ORDER BY u.username) FROM clan_members m JOIN users u ON u.id = m.user_id WHERE m.clan_id = c.id), '{}') AS members
+      FROM clans c ORDER BY c.created_at`);
+    res.json({ clans: r.rows });
+  } catch (err) {
+    res.status(500).json({ error: 'No se pudieron cargar los clanes.' });
+  }
+});
+
+app.post('/api/clans', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  const b = req.body || {};
+  const name = String(b.name || '').trim();
+  const tag = String(b.tag || '').trim().toUpperCase();
+  const desc = String(b.desc || '').trim().slice(0, 160);
+  if (!CLAN_KEYS_OK.test(name)) return res.status(400).json({ error: 'El nombre del clan debe tener de 3 a 40 caracteres.' });
+  if (!CLAN_TAG_OK.test(tag)) return res.status(400).json({ error: 'La etiqueta debe tener de 2 a 6 letras o números.' });
+  try {
+    const inClan = await pool.query('SELECT 1 FROM clan_members WHERE user_id = $1', [auth.id]);
+    if (inClan.rows.length) return res.status(409).json({ error: 'Ya perteneces a un clan. Sal de él primero.' });
+    const c = await pool.query(
+      'INSERT INTO clans (name, tag, leader_id, description) VALUES ($1, $2, $3, $4) RETURNING id',
+      [name, tag, auth.id, desc]
+    );
+    await pool.query('INSERT INTO clan_members (user_id, clan_id) VALUES ($1, $2)', [auth.id, c.rows[0].id]);
+    res.status(201).json({ success: true, id: c.rows[0].id });
+  } catch (err) {
+    res.status(err.code === '23505' ? 409 : 500).json({ error: err.code === '23505' ? 'Ese nombre o etiqueta ya existe.' : 'No se pudo crear el clan.' });
+  }
+});
+
+app.post('/api/clans/join', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  const clanId = Number((req.body || {}).clanId);
+  if (!Number.isInteger(clanId)) return res.status(400).json({ error: 'Clan no válido.' });
+  try {
+    const inClan = await pool.query('SELECT 1 FROM clan_members WHERE user_id = $1', [auth.id]);
+    if (inClan.rows.length) return res.status(409).json({ error: 'Ya perteneces a un clan.' });
+    const r = await pool.query(
+      `INSERT INTO clan_members (user_id, clan_id)
+       SELECT $1, c.id FROM clans c
+       WHERE c.id = $2 AND (SELECT COUNT(*) FROM clan_members m WHERE m.clan_id = c.id) < c.max_members
+       RETURNING clan_id`,
+      [auth.id, clanId]
+    );
+    if (!r.rows.length) return res.status(409).json({ error: 'El clan no existe o está lleno.' });
+    res.json({ success: true, clanId });
+  } catch (err) {
+    res.status(500).json({ error: 'No se pudo unir al clan.' });
+  }
+});
+
+app.post('/api/clans/leave', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  try {
+    const r = await pool.query('DELETE FROM clan_members WHERE user_id = $1 RETURNING clan_id', [auth.id]);
+    if (!r.rows.length) return res.status(404).json({ error: 'No perteneces a ningún clan.' });
+    // si el clan quedó vacío, se borra
+    await pool.query('DELETE FROM clans c WHERE c.id = $1 AND NOT EXISTS (SELECT 1 FROM clan_members m WHERE m.clan_id = c.id)', [r.rows[0].clan_id]);
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: 'No se pudo salir del clan.' });
+  }
+});
+
+app.get('/api/clans/mine', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  try {
+    const r = await pool.query('SELECT c.id, c.name, c.tag, c.level, c.buff, c.description AS desc FROM clan_members m JOIN clans c ON c.id = m.clan_id WHERE m.user_id = $1', [auth.id]);
+    res.json({ clan: r.rows[0] || null });
+  } catch (err) {
+    res.status(500).json({ error: 'No se pudo cargar tu clan.' });
+  }
+});
+
+// ========================================================
+// AMIGOS: listar y responder solicitudes
+// ========================================================
+app.get('/api/friends', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  try {
+    const r = await pool.query(
+      `SELECT from_name, to_name, status FROM friend_requests
+       WHERE lower(from_name) = lower($1) OR lower(to_name) = lower($1)
+       ORDER BY created_at DESC LIMIT 200`, [auth.username]);
+    res.json({ friends: r.rows });
+  } catch (err) {
+    res.status(500).json({ error: 'No se pudieron cargar los amigos.' });
+  }
+});
+
+app.post('/api/friends/respond', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  const from = String((req.body || {}).from || '');
+  const accept = !!(req.body || {}).accept;
+  try {
+    const r = await pool.query(
+      `UPDATE friend_requests SET status = $3
+       WHERE lower(from_name) = lower($1) AND lower(to_name) = lower($2) AND status = 'enviada' RETURNING id`,
+      [from, auth.username, accept ? 'aceptada' : 'rechazada']);
+    if (!r.rows.length) return res.status(404).json({ error: 'No hay solicitud pendiente de ese jugador.' });
+    res.json({ success: true, status: accept ? 'aceptada' : 'rechazada' });
+  } catch (err) {
+    res.status(500).json({ error: 'No se pudo responder.' });
+  }
+});
+
+// ========================================================
+// DATOS DEL JUGADOR (logros y progreso del navegador, solo claves permitidas)
+// ========================================================
+const USER_DATA_KEYS = new Set(['cloneXit.achv95.v1', 'cloneXit.friends.v1', 'cloneXit.skills.v1', 'cloneXit.profileExtra.v1', 'cloneXit.stash.v1']);
+
+app.get('/api/data/:key', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  const key = String(req.params.key || '');
+  if (!USER_DATA_KEYS.has(key)) return res.status(400).json({ error: 'Clave no permitida.' });
+  try {
+    const r = await pool.query('SELECT value, updated_at FROM user_data WHERE user_id = $1 AND data_key = $2', [auth.id, key]);
+    res.json({ value: r.rows[0] ? r.rows[0].value : null, updatedAt: r.rows[0] ? r.rows[0].updated_at : null });
+  } catch (err) {
+    res.status(500).json({ error: 'No se pudo cargar.' });
+  }
+});
+
+app.put('/api/data/:key', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  const key = String(req.params.key || '');
+  if (!USER_DATA_KEYS.has(key)) return res.status(400).json({ error: 'Clave no permitida.' });
+  const value = (req.body || {}).value;
+  if (value === undefined) return res.status(400).json({ error: 'Falta el valor.' });
+  if (JSON.stringify(value).length > 200000) return res.status(413).json({ error: 'Datos demasiado grandes.' });
+  try {
+    await pool.query(
+      `INSERT INTO user_data (user_id, data_key, value, updated_at) VALUES ($1, $2, $3, CURRENT_TIMESTAMP)
+       ON CONFLICT (user_id, data_key) DO UPDATE SET value = EXCLUDED.value, updated_at = CURRENT_TIMESTAMP`,
+      [auth.id, key, JSON.stringify(value)]);
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: 'No se pudo guardar.' });
+  }
+});
+
 app.get('/api/health', (req, res) => {
   res.json({ status: 'online', game: 'Dead Horizon Multiplayer Server', time: new Date() });
 });
@@ -1051,8 +1243,28 @@ wss.on('connection', (ws) => {
     }
 
     // Clanes: chat y aviso de guerra llegan a todos los jugadores conectados
-    if (msg.type === 'clan_chat' || msg.type === 'clan_war_start') {
-      const out = JSON.stringify({ ...msg, from: msg.type === 'clan_chat' ? me.username : msg.from, user: me.username });
+    if (msg.type === 'clan_chat') {
+      // solo llega a los miembros del mismo clan (según la base de datos)
+      let allowed = new Set();
+      try {
+        if (process.env.DATABASE_URL && me.accountId) {
+          const r = await pool.query(
+            `SELECT u.username FROM clan_members m
+             JOIN clan_members m2 ON m2.clan_id = m.clan_id
+             JOIN users u ON u.id = m2.user_id
+             WHERE m.user_id = $1`, [me.accountId]);
+          allowed = new Set(r.rows.map((x) => String(x.username).toLowerCase()));
+        }
+      } catch (e) { /* sin clan */ }
+      if (!allowed.size) return;
+      const out = JSON.stringify({ ...msg, from: me.username, user: me.username });
+      for (const [w, c] of clients) {
+        if (w !== ws && w.readyState === WebSocket.OPEN && allowed.has(String(c.username).toLowerCase())) w.send(out);
+      }
+      return;
+    }
+    if (msg.type === 'clan_war_start') {
+      const out = JSON.stringify({ ...msg, user: me.username });
       for (const w of clients.keys()) if (w !== ws && w.readyState === WebSocket.OPEN) w.send(out);
       return;
     }
