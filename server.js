@@ -106,6 +106,13 @@ async function initDB() {
       );
       CREATE UNIQUE INDEX IF NOT EXISTS identity_claims_uq ON identity_claims (field, lower(value));
       CREATE INDEX IF NOT EXISTS identity_claims_player ON identity_claims (player_id);
+      CREATE TABLE IF NOT EXISTS friend_requests (
+        id SERIAL PRIMARY KEY,
+        from_name VARCHAR(40) NOT NULL,
+        to_name VARCHAR(40) NOT NULL,
+        status VARCHAR(12) DEFAULT 'enviada',
+        created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+      );
       ALTER TABLE users ADD COLUMN IF NOT EXISTS coins INTEGER DEFAULT 350;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS banner_id VARCHAR(20) DEFAULT 'default';
       ALTER TABLE users ADD COLUMN IF NOT EXISTS daily_claim DATE;
@@ -705,6 +712,29 @@ app.post('/api/shop/daily-claim', async (req, res) => {
   }
 });
 
+// Solicitud de amistad (el usuario que envía se toma de la sesión; el destinatario es un apodo)
+app.post('/api/friends/request', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  const to = String((req.body || {}).to || '').trim();
+  if (!to) return res.status(400).json({ error: 'Falta el destinatario.' });
+  if (to.toLowerCase() === String(auth.username || '').toLowerCase()) {
+    return res.status(400).json({ error: 'No puedes agregarte a ti mismo.' });
+  }
+  try {
+    const dup = await pool.query(
+      "SELECT status FROM friend_requests WHERE lower(from_name) = lower($1) AND lower(to_name) = lower($2) AND status = 'enviada' LIMIT 1",
+      [auth.username, to]
+    );
+    if (dup.rows.length) return res.json({ success: true, status: 'enviada' });
+    await pool.query('INSERT INTO friend_requests (from_name, to_name) VALUES ($1, $2)', [auth.username, to]);
+    res.json({ success: true, status: 'enviada' });
+  } catch (err) {
+    res.status(500).json({ error: 'No se pudo enviar la solicitud.' });
+  }
+});
+
 app.get('/api/health', (req, res) => {
   res.json({ status: 'online', game: 'Dead Horizon Multiplayer Server', time: new Date() });
 });
@@ -1017,6 +1047,19 @@ wss.on('connection', (ws) => {
 
     if (msg.type === 'shoot') {
       broadcastRoom(room, { type: 'player_shoot', id: me.id, origin: msg.origin, direction: msg.direction, weapon: msg.weapon }, ws);
+      return;
+    }
+
+    // Clanes: chat y aviso de guerra llegan a todos los jugadores conectados
+    if (msg.type === 'clan_chat' || msg.type === 'clan_war_start') {
+      const out = JSON.stringify({ ...msg, from: msg.type === 'clan_chat' ? me.username : msg.from, user: me.username });
+      for (const w of clients.keys()) if (w !== ws && w.readyState === WebSocket.OPEN) w.send(out);
+      return;
+    }
+    // Logros públicos: se reenvían a la sala
+    if (msg.type === 'achievements') {
+      const vr = me.room ? rooms.get(me.room) : null;
+      if (vr) broadcastRoom(vr, { type: 'achievements', from: me.username, payload: msg.payload }, ws);
       return;
     }
 
