@@ -106,6 +106,15 @@ async function initDB() {
       );
       CREATE UNIQUE INDEX IF NOT EXISTS identity_claims_uq ON identity_claims (field, lower(value));
       CREATE INDEX IF NOT EXISTS identity_claims_player ON identity_claims (player_id);
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS coins INTEGER DEFAULT 350;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS banner_id VARCHAR(20) DEFAULT 'default';
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS daily_claim DATE;
+      CREATE TABLE IF NOT EXISTS shop_owned (
+        user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+        item_id VARCHAR(40) NOT NULL,
+        bought_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (user_id, item_id)
+      );
     `);
     console.log('Tablas sincronizadas en Neon PostgreSQL (incluye verificación de cuentas).');
   } catch (err) {
@@ -593,6 +602,106 @@ app.post('/api/identity/claim', async (req, res) => {
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ success: false });
+  }
+});
+
+// ========================================================
+// TIENDA (monedas y artículos). Los precios viven SOLO en el servidor.
+// ========================================================
+const SHOP_PRICES = {
+  neon: 200, gold: 350, crimson: 250, toxic: 180, void: 400, ice: 180,
+  nv_scope: 350
+};
+const SHOP_BANNERS = new Set(['default', 'neon', 'gold', 'crimson', 'toxic', 'void', 'ice']);
+const DAILY_COINS = 100;
+
+async function shopState(userId) {
+  const u = await pool.query('SELECT coins, banner_id, daily_claim FROM users WHERE id = $1', [userId]);
+  if (!u.rows.length) return null;
+  const owned = await pool.query('SELECT item_id FROM shop_owned WHERE user_id = $1', [userId]);
+  const today = new Date().toISOString().slice(0, 10);
+  const claimed = u.rows[0].daily_claim ? new Date(u.rows[0].daily_claim).toISOString().slice(0, 10) === today : false;
+  return {
+    coins: u.rows[0].coins ?? 350,
+    banner: u.rows[0].banner_id || 'default',
+    owned: owned.rows.map((r) => r.item_id),
+    dailyClaimedToday: claimed
+  };
+}
+
+// Estado de la tienda del jugador (monedas, artículos, banner)
+app.get('/api/shop/state', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  try {
+    const st = await shopState(auth.id);
+    if (!st) return res.status(404).json({ error: 'Cuenta no encontrada.' });
+    res.json(st);
+  } catch (err) {
+    res.status(500).json({ error: 'No se pudo cargar la tienda.' });
+  }
+});
+
+// Compra un artículo: el precio lo decide el servidor, no el navegador
+app.post('/api/shop/buy', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  const itemId = String((req.body || {}).itemId || '');
+  const price = SHOP_PRICES[itemId];
+  if (price === undefined) return res.status(400).json({ error: 'Ese artículo no está en la tienda.' });
+  try {
+    const owned = await pool.query('SELECT 1 FROM shop_owned WHERE user_id = $1 AND item_id = $2', [auth.id, itemId]);
+    if (owned.rows.length) return res.status(409).json({ error: 'Ya tienes este artículo.' });
+    // descuento atómico: solo si alcanzan las monedas
+    const r = await pool.query(
+      'UPDATE users SET coins = coins - $2 WHERE id = $1 AND coins >= $2 RETURNING coins',
+      [auth.id, price]
+    );
+    if (!r.rows.length) return res.status(402).json({ error: 'No tienes suficientes monedas.' });
+    await pool.query('INSERT INTO shop_owned (user_id, item_id) VALUES ($1, $2)', [auth.id, itemId]);
+    res.json({ success: true, coins: r.rows[0].coins, itemId });
+  } catch (err) {
+    res.status(500).json({ error: 'No se pudo completar la compra.' });
+  }
+});
+
+// Equipa un banner que ya es tuyo
+app.post('/api/shop/equip', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  const bannerId = String((req.body || {}).bannerId || 'default');
+  if (!SHOP_BANNERS.has(bannerId)) return res.status(400).json({ error: 'Banner no válido.' });
+  try {
+    if (bannerId !== 'default') {
+      const owned = await pool.query('SELECT 1 FROM shop_owned WHERE user_id = $1 AND item_id = $2', [auth.id, bannerId]);
+      if (!owned.rows.length) return res.status(403).json({ error: 'No tienes ese banner.' });
+    }
+    await pool.query('UPDATE users SET banner_id = $2 WHERE id = $1', [auth.id, bannerId]);
+    res.json({ success: true, banner: bannerId });
+  } catch (err) {
+    res.status(500).json({ error: 'No se pudo equipar el banner.' });
+  }
+});
+
+// Monedas diarias: una vez por día (fecha del servidor)
+app.post('/api/shop/daily-claim', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  try {
+    const r = await pool.query(
+      `UPDATE users SET coins = coins + $2, daily_claim = CURRENT_DATE
+       WHERE id = $1 AND (daily_claim IS NULL OR daily_claim < CURRENT_DATE)
+       RETURNING coins`,
+      [auth.id, DAILY_COINS]
+    );
+    if (!r.rows.length) return res.status(409).json({ error: 'Ya reclamaste las monedas de hoy.' });
+    res.json({ success: true, coins: r.rows[0].coins, added: DAILY_COINS });
+  } catch (err) {
+    res.status(500).json({ error: 'No se pudo reclamar.' });
   }
 });
 
