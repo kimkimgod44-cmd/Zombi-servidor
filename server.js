@@ -1020,6 +1020,21 @@ wss.on('connection', (ws) => {
       return;
     }
 
+    // Chat de voz (WebRTC): solo se reenvía la señalización entre jugadores de la MISMA sala
+    if (msg.type === 'rtc_signal') {
+      const vroom = me.room ? rooms.get(me.room) : null;
+      if (!vroom) return;
+      if (JSON.stringify(msg.data || {}).length > 8000) return;
+      const to = String(msg.to || '');
+      for (const w of vroom.members) {
+        const c = clients.get(w);
+        if (c && c.username === to && w !== ws && w.readyState === WebSocket.OPEN) {
+          w.send(JSON.stringify({ type: 'rtc_signal', from: me.username, data: msg.data }));
+        }
+      }
+      return;
+    }
+
     // Mensajes de equipo (multijugador extendido): se reenvían a la sala
     if (['ammo_gift','beacon_flare','heal_gift','radar_ping','tactical_ping','team_emote','vehicle_horn','zombie_eliminated'].includes(msg.type)) {
       broadcastRoom(room, { ...msg, id: me.id, username: me.username }, ws);
