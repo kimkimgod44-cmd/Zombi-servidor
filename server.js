@@ -911,6 +911,12 @@ wss.on('connection', (ws) => {
       return;
     }
 
+    // Mensajes de equipo (multijugador extendido): se reenvían a la sala
+    if (['ammo_gift','beacon_flare','heal_gift','radar_ping','tactical_ping','team_emote','vehicle_horn','zombie_eliminated'].includes(msg.type)) {
+      broadcastRoom(room, { ...msg, id: me.id, username: me.username }, ws);
+      return;
+    }
+
     // Revivir compañeros caídos
     if (msg.type === 'set_profile') {
       me.avatar = String(msg.avatar || '').slice(0, 16);
