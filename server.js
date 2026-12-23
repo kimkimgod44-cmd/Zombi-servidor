@@ -970,7 +970,8 @@ function broadcastRoom(room, data, exclude = null) {
 function broadcastRoomUpdate(room) {
   const names = roomMembers(room).map((p) => p.username);
   const hostMe = roomMembers(room).find((p) => p.id === room.host);
-  broadcastRoom(room, { type: 'room_update', code: room.code, host: hostMe ? hostMe.username : '', players: names });
+  const avatars = Object.fromEntries(roomMembers(room).map((p) => [p.username, p.avatar || '']));
+  broadcastRoom(room, { type: 'room_update', code: room.code, host: hostMe ? hostMe.username : '', players: names, avatars });
 }
 
 function leaveRoom(ws) {
@@ -1002,7 +1003,7 @@ function leaveRoom(ws) {
 }
 
 function roomPlayers(room) {
-  return roomMembers(room).map((p) => ({ id: p.id, username: p.username, x: p.x || 0, y: p.y || 0, z: p.z || 16, yaw: p.yaw || 0, action: 'idle', health: typeof p.health === 'number' ? p.health : 100 }));
+  return roomMembers(room).map((p) => ({ id: p.id, username: p.username, avatar: p.avatar || '', x: p.x || 0, y: p.y || 0, z: p.z || 16, yaw: p.yaw || 0, action: 'idle', health: typeof p.health === 'number' ? p.health : 100 }));
 }
 
 // ---------- modo espectador ----------
@@ -1043,7 +1044,7 @@ function joinRoom(ws, room) {
   const hostMe = roomMembers(room).find((p) => p.id === room.host);
   sendTo(ws, { type: 'room_joined', code: room.code, host: hostMe ? hostMe.username : me.username, players: players.map((p) => p.username), selfId: me.id });
   sendTo(ws, { type: 'init', selfId: me.id, players: players.filter((p) => p.id !== me.id) });
-  const joinedPayload = { type: 'player_joined', player: { id: me.id, username: me.username, x: 0, y: 0, z: 16, yaw: 0, action: 'idle', health: 100 } };
+  const joinedPayload = { type: 'player_joined', player: { id: me.id, username: me.username, avatar: me.avatar || '', x: 0, y: 0, z: 16, yaw: 0, action: 'idle', health: 100 } };
   broadcastRoom(room, joinedPayload, ws);
   sendSpectators(room, joinedPayload);
   if (room.watchers.size > 0) sendTo(ws, { type: 'spec_stream', on: true });
