@@ -1291,6 +1291,31 @@ wss.on('connection', (ws) => {
       return;
     }
 
+    // Invitación de dúo: solo llega al jugador indicado (misma sala)
+    if (msg.type === 'duo_invite') {
+      const iroom = me.room ? rooms.get(me.room) : null;
+      if (!iroom) return;
+      const target = String(msg.to || '').toLowerCase();
+      if (!target) return;
+      for (const w of iroom.members) {
+        const c = clients.get(w);
+        if (c && w !== ws && String(c.username || '').toLowerCase() === target && w.readyState === WebSocket.OPEN) {
+          w.send(JSON.stringify({ type: 'duo_invite', from: me.username, to: c.username, accepted: !!msg.accepted }));
+        }
+      }
+      return;
+    }
+
+    // Dúo: aviso informativo, no requiere reenvío
+    if (msg.type === 'duo_request') return;
+
+    // Caja de suministro tomada: se avisa a los demás de la sala
+    if (msg.type === 'supply_taken') {
+      if (!room) return;
+      broadcastRoom(room, { type: 'supply_taken', name: String(msg.name || me.username || '').slice(0, 32), taken: Math.max(0, Math.min(3, Number(msg.taken) || 0)), id: me.id, username: me.username }, ws);
+      return;
+    }
+
     // Mensajes de equipo (multijugador extendido): se reenvían a la sala
     if (['ammo_gift','beacon_flare','heal_gift','radar_ping','tactical_ping','team_emote','vehicle_horn','zombie_eliminated'].includes(msg.type)) {
       broadcastRoom(room, { ...msg, id: me.id, username: me.username }, ws);
