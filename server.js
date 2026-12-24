@@ -927,6 +927,24 @@ app.get('/api/friends', async (req, res) => {
   }
 });
 
+app.post('/api/friends/remove', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  const name = String((req.body || {}).name || '').trim();
+  if (!name) return res.status(400).json({ error: 'Falta el nombre.' });
+  try {
+    await pool.query(
+      `DELETE FROM friend_requests
+       WHERE (lower(from_name) = lower($1) AND lower(to_name) = lower($2))
+          OR (lower(from_name) = lower($2) AND lower(to_name) = lower($1))`,
+      [auth.username, name]);
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: 'No se pudo eliminar.' });
+  }
+});
+
 app.post('/api/friends/respond', async (req, res) => {
   const auth = requireAuth(req, res);
   if (!auth) return;
