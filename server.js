@@ -548,30 +548,30 @@ app.post('/api/leaderboard/submit', async (req, res) => {
   }
 });
 
-// Guardado y carga en la nube (solo cuentas verificadas)
+// Guardado y carga en la nube (cualquier cuenta con sesión válida)
 app.post('/api/saves/cloud-save', async (req, res) => {
   const auth = requireAuth(req, res);
   if (!auth) return;
+  if (!requireDB(res)) return;
   const { slot, saveData } = req.body || {};
   if (!saveData) return res.status(400).json({ error: 'Faltan datos de guardado' });
 
   try {
-    if (process.env.DATABASE_URL) {
-      const r = await pool.query(`
-        INSERT INTO cloud_saves (user_id, save_slot, save_data)
-        SELECT id, $2, $3 FROM users WHERE id = $1 AND verified = true
-        ON CONFLICT (user_id, save_slot) DO UPDATE SET
-          save_data = EXCLUDED.save_data,
-          updated_at = CURRENT_TIMESTAMP
-        RETURNING user_id
-      `, [auth.id, slot || 'slot_1', JSON.stringify(saveData)]);
-      if (r.rowCount === 0) {
-        return res.status(403).json({ error: 'La cuenta no existe o no está verificada.' });
-      }
+    const r = await pool.query(`
+      INSERT INTO cloud_saves (user_id, save_slot, save_data)
+      VALUES ($1, $2, $3)
+      ON CONFLICT (user_id, save_slot) DO UPDATE SET
+        save_data = EXCLUDED.save_data,
+        updated_at = CURRENT_TIMESTAMP
+      RETURNING user_id
+    `, [auth.id, slot || 'slot_1', JSON.stringify(saveData)]);
+    if (r.rowCount === 0) {
+      return res.status(404).json({ error: 'La cuenta ya no existe.' });
     }
     res.json({ success: true, message: 'Partida sincronizada en Neon Cloud.' });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('Error en /api/saves/cloud-save:', err.message);
+    res.status(500).json({ error: 'No se pudo guardar en la nube. Intenta de nuevo.' });
   }
 });
 
