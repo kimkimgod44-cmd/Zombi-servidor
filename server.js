@@ -147,6 +147,16 @@ async function initDB() {
         bought_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
         PRIMARY KEY (user_id, item_id)
       );
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS gold INTEGER DEFAULT 0;
+      CREATE TABLE IF NOT EXISTS mails (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+        subject VARCHAR(120) NOT NULL,
+        gold INTEGER DEFAULT 0,
+        claimed BOOLEAN DEFAULT false,
+        created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS mails_user_idx ON mails (user_id);
     `);
     console.log('Tablas sincronizadas en Neon PostgreSQL (incluye verificación de cuentas).');
   } catch (err) {
@@ -362,6 +372,13 @@ app.post('/api/auth/register', async (req, res) => {
       }
     }
     if (!user) return res.status(500).json({ error: 'No se pudo asignar un ID de jugador. Intenta de nuevo.' });
+
+    try {
+      await pool.query(
+        `INSERT INTO mails (user_id, subject, gold) VALUES ($1, $2, $3)`,
+        [user.id, '🎁 Bienvenida a Dead Horizon', 50]
+      );
+    } catch (err) { /* el correo de bienvenida no es crítico */ }
 
     const token = jwt.sign({ id: user.id, username: user.username, handle: user.handle }, JWT_SECRET, { expiresIn: '30d' });
     res.status(201).json({
@@ -925,6 +942,46 @@ app.post('/api/friends/respond', async (req, res) => {
     res.json({ success: true, status: accept ? 'aceptada' : 'rechazada' });
   } catch (err) {
     res.status(500).json({ error: 'No se pudo responder.' });
+  }
+});
+
+// ========================================================
+// CORREO: 💰 Bolsa de Oro por correos (solo cuentas verificadas)
+// ========================================================
+app.get('/api/mail', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  try {
+    const u = await pool.query('SELECT gold, verified FROM users WHERE id = $1', [auth.id]);
+    if (!u.rows.length) return res.status(404).json({ error: 'Cuenta no encontrada.' });
+    const m = await pool.query(
+      'SELECT id, subject, gold, claimed FROM mails WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50',
+      [auth.id]
+    );
+    res.json({ gold: u.rows[0].gold | 0, verified: !!u.rows[0].verified, mails: m.rows });
+  } catch (err) {
+    res.status(500).json({ error: 'No se pudo cargar el correo.' });
+  }
+});
+
+app.post('/api/mail/claim', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  const id = Number((req.body || {}).id);
+  if (!Number.isInteger(id)) return res.status(400).json({ error: 'Correo no válido.' });
+  try {
+    const m = await pool.query(
+      'UPDATE mails SET claimed = true WHERE id = $1 AND user_id = $2 AND claimed = false RETURNING gold',
+      [id, auth.id]
+    );
+    if (!m.rows.length) return res.status(409).json({ error: 'Ese correo ya fue reclamado o no existe.' });
+    const added = m.rows[0].gold | 0;
+    const u = await pool.query('UPDATE users SET gold = gold + $1 WHERE id = $2 RETURNING gold', [added, auth.id]);
+    res.json({ success: true, added, gold: u.rows[0].gold });
+  } catch (err) {
+    res.status(500).json({ error: 'No se pudo reclamar el correo.' });
   }
 });
 
