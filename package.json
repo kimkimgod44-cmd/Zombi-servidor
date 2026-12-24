@@ -1,7 +1,7 @@
 {
   "name": "dead-horizon-server",
   "version": "1.0.0",
-  "description": "Backend de autenticaci\u00f3n y guardado en la nube para Dead Horizon (Render + Neon PostgreSQL + Gmail + GitHub)",
+  "description": "Servidor Multijugador y API para Dead Horizon",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
