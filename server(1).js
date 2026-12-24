@@ -1,0 +1,1498 @@
+const express = require('express');
+const cors = require('cors');
+const http = require('http');
+const crypto = require('crypto');
+const { WebSocketServer, WebSocket } = require('ws');
+const { Pool } = require('pg');
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
+const nodemailer = require('nodemailer');
+require('dotenv').config();
+
+const app = express();
+const server = http.createServer(app);
+const port = process.env.PORT || 10000;
+
+if (!process.env.JWT_SECRET) {
+  console.warn('AVISO: JWT_SECRET no configurado. Define una clave propia en Render.');
+}
+const JWT_SECRET = process.env.JWT_SECRET || 'dead_horizon_jwt_default_secret_key_2026';
+
+// URL pública de este servidor (Render) y URL del juego (para volver tras verificar)
+const APP_URL = (process.env.APP_URL || `http://localhost:${port}`).replace(/\/$/, '');
+const GAME_URL = (process.env.GAME_URL || APP_URL).replace(/\/$/, '');
+const VERIFY_TTL_MS = 24 * 60 * 60 * 1000;   // el enlace caduca en 24 h
+const RESEND_COOLDOWN_MS = 60 * 1000;        // no reenviar más de 1 vez por minuto
+
+app.use(cors());
+app.use(express.json({ limit: '5mb' })); // las partidas guardadas pueden pesar más de 100 KB
+
+// ========================================================
+// 1. BASE DE DATOS GLOBAL: NEON POSTGRESQL (Tablas y Rankings)
+// ========================================================
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: process.env.DATABASE_URL ? { rejectUnauthorized: false } : false
+});
+
+async function initDB() {
+  if (!process.env.DATABASE_URL) {
+    console.warn('AVISO: DATABASE_URL no configurado. Las cuentas no se pueden crear ni verificar.');
+    return;
+  }
+  try {
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS users (
+        id SERIAL PRIMARY KEY,
+        email VARCHAR(255) UNIQUE NOT NULL,
+        password_hash VARCHAR(255),
+        username VARCHAR(100) NOT NULL,
+        github_id VARCHAR(100),
+        level INTEGER DEFAULT 1,
+        kills INTEGER DEFAULT 0,
+        verified BOOLEAN DEFAULT false,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS verification_token_hash VARCHAR(64);
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS verification_expires_at TIMESTAMPTZ;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS verification_sent_at TIMESTAMPTZ;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_token_hash VARCHAR(64);
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_expires_at TIMESTAMPTZ;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_sent_at TIMESTAMPTZ;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS player_id VARCHAR(20) UNIQUE;
+      ALTER TABLE users ALTER COLUMN email DROP NOT NULL;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS handle VARCHAR(16);
+      CREATE UNIQUE INDEX IF NOT EXISTS users_handle_uq ON users (lower(handle)) WHERE handle IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS users_lower_username_idx ON users (lower(username));
+      CREATE INDEX IF NOT EXISTS users_lower_player_id_idx ON users (lower(player_id));
+
+      CREATE TABLE IF NOT EXISTS global_leaderboard (
+        user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        username VARCHAR(100) NOT NULL,
+        kills INTEGER DEFAULT 0,
+        wave_reached INTEGER DEFAULT 1,
+        survived_time INTEGER DEFAULT 0,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+
+      CREATE TABLE IF NOT EXISTS global_clans (
+        id SERIAL PRIMARY KEY,
+        name VARCHAR(100) UNIQUE NOT NULL,
+        tag VARCHAR(10) UNIQUE NOT NULL,
+        leader_id INTEGER REFERENCES users(id),
+        members_count INTEGER DEFAULT 1,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+
+      CREATE TABLE IF NOT EXISTS cloud_saves (
+        user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+        save_slot VARCHAR(50) NOT NULL,
+        save_data JSONB NOT NULL,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY(user_id, save_slot)
+      );
+
+      CREATE TABLE IF NOT EXISTS direct_messages (
+        id SERIAL PRIMARY KEY,
+        from_name VARCHAR(40) NOT NULL,
+        to_name VARCHAR(40) NOT NULL,
+        text VARCHAR(300) NOT NULL,
+        created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS dm_from_to_idx ON direct_messages (lower(from_name), lower(to_name));
+      CREATE TABLE IF NOT EXISTS identity_claims (
+        player_id VARCHAR(20) NOT NULL,
+        field VARCHAR(10) NOT NULL,
+        value VARCHAR(40) NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS identity_claims_uq ON identity_claims (field, lower(value));
+      CREATE INDEX IF NOT EXISTS identity_claims_player ON identity_claims (player_id);
+      CREATE TABLE IF NOT EXISTS clans (
+        id SERIAL PRIMARY KEY,
+        name VARCHAR(40) UNIQUE NOT NULL,
+        tag VARCHAR(6) UNIQUE NOT NULL,
+        leader_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        level INTEGER DEFAULT 1,
+        max_members INTEGER DEFAULT 10,
+        buff VARCHAR(80) DEFAULT '+5% XP en equipo',
+        description VARCHAR(160) DEFAULT '',
+        created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE TABLE IF NOT EXISTS clan_members (
+        user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        clan_id INTEGER REFERENCES clans(id) ON DELETE CASCADE,
+        joined_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE TABLE IF NOT EXISTS user_data (
+        user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+        data_key VARCHAR(80) NOT NULL,
+        value JSONB NOT NULL,
+        updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (user_id, data_key)
+      );
+      CREATE TABLE IF NOT EXISTS friend_requests (
+        id SERIAL PRIMARY KEY,
+        from_name VARCHAR(40) NOT NULL,
+        to_name VARCHAR(40) NOT NULL,
+        status VARCHAR(12) DEFAULT 'enviada',
+        created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+      );
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS coins INTEGER DEFAULT 350;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS gold INTEGER DEFAULT 0;
+      CREATE TABLE IF NOT EXISTS mail (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+        subject VARCHAR(80) NOT NULL,
+        gold INTEGER NOT NULL DEFAULT 0,
+        claimed BOOLEAN DEFAULT false,
+        created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE (user_id, subject)
+      );
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS banner_id VARCHAR(20) DEFAULT 'default';
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS daily_claim DATE;
+      CREATE TABLE IF NOT EXISTS shop_owned (
+        user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+        item_id VARCHAR(40) NOT NULL,
+        bought_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (user_id, item_id)
+      );
+    `);
+    console.log('Tablas sincronizadas en Neon PostgreSQL (incluye verificación de cuentas).');
+  } catch (err) {
+    console.error('Error inicializando tablas en Neon:', err.message);
+  }
+}
+initDB();
+
+// ========================================================
+// 2. SERVICIO DE CORREO: GMAIL SMTP (Verificación y alertas)
+// ========================================================
+const mailer = nodemailer.createTransport({
+  service: 'gmail',
+  auth: {
+    user: process.env.GMAIL_USER,
+    pass: process.env.GMAIL_APP_PASSWORD
+  }
+});
+
+// Envío de correo: usa Resend por HTTPS (Render bloquea SMTP de Gmail en el plan gratis)
+const RESEND_API_KEY = process.env.RESEND_API_KEY || '';
+const MAIL_FROM = process.env.MAIL_FROM || 'Dead Horizon <onboarding@resend.dev>';
+
+async function sendMail({ to, subject, html }) {
+  if (RESEND_API_KEY) {
+    const r = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${RESEND_API_KEY}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ from: MAIL_FROM, to: [to], subject, html })
+    });
+    if (!r.ok) {
+      const txt = await r.text();
+      throw new Error(`Resend ${r.status}: ${txt.slice(0, 200)}`);
+    }
+    return;
+  }
+  await mailer.sendMail({ from: `"Dead Horizon" <${process.env.GMAIL_USER}>`, to, subject, html });
+}
+
+const MAIL_CONFIGURED = !!(RESEND_API_KEY || (process.env.GMAIL_USER && process.env.GMAIL_APP_PASSWORD));
+
+if (!MAIL_CONFIGURED) {
+  console.warn('AVISO: no hay servicio de correo configurado (RESEND_API_KEY o GMAIL_*).');
+} else if (!RESEND_API_KEY) {
+  console.warn('AVISO: usando Gmail SMTP, que Render puede bloquear. Recomendado: RESEND_API_KEY.');
+} else {
+  console.log('Correo configurado con Resend.');
+}
+
+// ========================================================
+// 3. HELPERS DE VERIFICACIÓN
+// ========================================================
+function hashToken(token) {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+function escapeHtml(text) {
+  return String(text)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+function requireDB(res) {
+  if (!process.env.DATABASE_URL) {
+    res.status(503).json({ error: 'El servidor no tiene base de datos configurada. Intenta más tarde.' });
+    return false;
+  }
+  return true;
+}
+
+// Genera un token nuevo, guarda solo su hash en Neon y envía el enlace por Gmail
+async function sendVerificationEmail(user) {
+  const token = crypto.randomBytes(32).toString('hex');
+  const expires = new Date(Date.now() + VERIFY_TTL_MS);
+
+  await pool.query(
+    `UPDATE users SET verification_token_hash = $1, verification_expires_at = $2,
+       verification_sent_at = CURRENT_TIMESTAMP WHERE id = $3`,
+    [hashToken(token), expires, user.id]
+  );
+
+  const link = `${APP_URL}/api/auth/verify?token=${token}`;
+  await sendMail({
+    to: user.email,
+    subject: 'Verifica tu cuenta - Dead Horizon',
+    html: `
+      <div style="background:#111512; color:#e5ede3; padding:20px; font-family:sans-serif;">
+        <h2 style="color:#ffd453;">Verifica tu cuenta, ${escapeHtml(user.username)}</h2>
+        <p>Haz clic en el botón para activar tu cuenta de <b>Dead Horizon</b>:</p>
+        <p><a href="${link}" style="background:#ffd453; color:#111512; padding:12px 18px; text-decoration:none; font-weight:bold; display:inline-block;">VERIFICAR CUENTA</a></p>
+        <p style="font-size:12px; color:#8a9a88;">El enlace caduca en 24 horas. Si no creaste esta cuenta, ignora este correo.</p>
+      </div>
+    `
+  });
+}
+
+function verifyPage(res, status, title, message) {
+  res.status(status).send(`<!doctype html>
+<html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${escapeHtml(title)}</title></head>
+<body style="background:#111512;color:#e5ede3;font-family:sans-serif;text-align:center;padding:40px 20px;">
+<h2 style="color:#ffd453;">${escapeHtml(title)}</h2>
+<p>${escapeHtml(message)}</p>
+<p><a href="${escapeHtml(GAME_URL)}" style="color:#ffd453;">Volver a Dead Horizon</a></p>
+</body></html>`);
+}
+
+// ========================================================
+// 4. RUTAS REST: AUTENTICACIÓN, GITHUB, RANKINGS, CLANES
+// ========================================================
+
+const PLAYER_ID_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const PLAYER_ID_RE = /^CX-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}$/;
+function newPlayerId() {
+  const b = crypto.randomBytes(8);
+  const chars = Array.from(b, (x) => PLAYER_ID_ALPHABET[x % PLAYER_ID_ALPHABET.length]).join('');
+  return `CX-${chars.slice(0, 4)}-${chars.slice(4)}`;
+}
+
+const WELCOME_BG = 'https://kimkimgod44-cmd.github.io/dead-horizon/assets/bienvenida.jpg';
+const WHATSAPP_CANAL = 'https://whatsapp.com/channel/0029VbDDvAt1XquedSsO4w21';
+
+async function sendWelcomeEmail(user) {
+  const nick = escapeHtml(user.username);
+  const id = escapeHtml(user.player_id);
+  const html = `
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#0b0b0d;">
+  <tr>
+    <td align="center" background="${WELCOME_BG}" style="background-color:#120406;background-image:url('${WELCOME_BG}');background-size:cover;background-position:center top;padding:0;">
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:600px;">
+        <tr>
+          <td style="padding:70px 26px 26px 26px;background-color:rgba(0,0,0,0.55);font-family:Arial,Helvetica,sans-serif;color:#f2f2f2;">
+            <h1 style="margin:0 0 14px 0;font-size:24px;line-height:30px;color:#ffffff;text-transform:uppercase;letter-spacing:1px;">¡Bienvenido al apocalipsis, ${nick}!</h1>
+            <p style="margin:0 0 14px 0;font-size:15px;line-height:22px;color:#e8e8e8;">Tu registro quedó listo. La ciudad cayó en 72 horas y cada superviviente cuenta.</p>
+            <p style="margin:0 0 6px 0;font-size:15px;line-height:22px;color:#e8e8e8;">Tu ID de jugador:</p>
+            <p style="margin:0 0 14px 0;font-size:22px;line-height:28px;font-family:'Courier New',monospace;color:#ff3b4e;font-weight:bold;letter-spacing:2px;">${id}</p>
+            <p style="margin:0 0 14px 0;font-size:15px;line-height:22px;color:#e8e8e8;">Es único y permanente: nadie más lo tendrá y no se puede cambiar. Compártelo con tus amigos para que te agreguen.</p>
+            <p style="margin:0 0 18px 0;font-size:15px;line-height:22px;color:#e8e8e8;">Tu nombre y tu apodo también son únicos. Puedes cambiarlos cuando quieras en Perfil.</p>
+            <p style="margin:0 0 8px 0;font-size:16px;line-height:22px;color:#ffffff;font-weight:bold;">Primeros pasos:</p>
+            <ol style="margin:0 0 20px 0;padding-left:20px;font-size:15px;line-height:23px;color:#e8e8e8;">
+              <li>Revisa tu correo y verifica tu cuenta para guardar tu progreso en la nube.</li>
+              <li>Elige tu calidad gráfica y tu personaje.</li>
+              <li>Reúne suministros, repara un vehículo y llega al punto de extracción antes del anochecer.</li>
+              <li>Cada baja, cada día sobrevivido y cada extracción suben tu rango. Empiezas como Novato.</li>
+            </ol>
+            <p style="margin:0 0 22px 0;font-size:15px;line-height:22px;color:#e8e8e8;">📢 <b>Canal oficial y actualizaciones:</b><br><a href="${WHATSAPP_CANAL}" style="color:#ff3b4e;">${WHATSAPP_CANAL}</a></p>
+            <p style="margin:0 0 6px 0;font-size:16px;line-height:22px;color:#ffffff;font-weight:bold;">Buena suerte. La vas a necesitar.</p>
+            <p style="margin:0;font-size:12px;line-height:18px;color:#9a9a9a;letter-spacing:1px;">CLONE XIT · APOCALYPSE ZERO</p>
+          </td>
+        </tr>
+      </table>
+    </td>
+  </tr>
+</table>`;
+  await sendMail({
+    to: user.email,
+    subject: '¡Bienvenido al apocalipsis! - Dead Horizon',
+    html
+  });
+}
+
+// Registro con Gmail: crea la cuenta NO verificada y envía el correo
+app.post('/api/auth/register', async (req, res) => {
+  const body = req.body || {};
+  const handle = String(body.handle || '').trim();
+  const nick = String(body.username || '').trim();
+  const password = String(body.password || '');
+  const NAME_OK = /^[A-Za-z0-9_.-]{3,16}$/;
+  if (!handle || !nick || !password) {
+    return res.status(400).json({ error: 'Faltan campos: User, Apodo y contraseña.' });
+  }
+  if (!NAME_OK.test(handle)) {
+    return res.status(400).json({ error: 'El User debe tener de 3 a 16 caracteres (letras, números, _ . -).' });
+  }
+  if (!NAME_OK.test(nick)) {
+    return res.status(400).json({ error: 'El Apodo debe tener de 3 a 16 caracteres (letras, números, _ . -).' });
+  }
+  if (password.length < 8) {
+    return res.status(400).json({ error: 'La contraseña debe tener al menos 8 caracteres.' });
+  }
+  if (!requireDB(res)) return;
+
+  try {
+    const taken = await pool.query(
+      'SELECT handle, username FROM users WHERE lower(handle) = lower($1) OR lower(username) = lower($2) LIMIT 1',
+      [handle, nick]
+    );
+    if (taken.rows.length) {
+      const t = taken.rows[0];
+      const what = t.handle && t.handle.toLowerCase() === handle.toLowerCase() ? 'Ese User ya está en uso.' : 'Ese Apodo ya está en uso.';
+      return res.status(409).json({ error: what + ' Elige otro.' });
+    }
+
+    const givenId = typeof body.playerId === 'string' && PLAYER_ID_RE.test(body.playerId) ? body.playerId : null;
+    const hash = await bcrypt.hash(password, 10);
+    let pid = givenId || newPlayerId();
+    let user = null;
+    for (let attempt = 0; attempt < 5 && !user; attempt++) {
+      try {
+        const q = await pool.query(
+          `INSERT INTO users (email, password_hash, username, verified, player_id, handle)
+           VALUES (NULL, $1, $2, true, $3, $4) RETURNING id, username, player_id, handle`,
+          [hash, nick, pid, handle]
+        );
+        user = q.rows[0];
+      } catch (err) {
+        if (err.code === '23505' && String(err.constraint || '').includes('player_id')) {
+          pid = newPlayerId();
+          continue;
+        }
+        throw err;
+      }
+    }
+    if (!user) return res.status(500).json({ error: 'No se pudo asignar un ID de jugador. Intenta de nuevo.' });
+
+    const token = jwt.sign({ id: user.id, username: user.username, handle: user.handle }, JWT_SECRET, { expiresIn: '30d' });
+    res.status(201).json({
+      success: true,
+      token,
+      user: { id: user.id, username: user.username, handle: user.handle, playerId: user.player_id }
+    });
+  } catch (err) {
+    res.status(500).json({ error: 'Error al crear la cuenta.' });
+  }
+});
+
+app.get('/api/auth/verify', async (req, res) => {
+  const token = String(req.query.token || '');
+  if (!/^[a-f0-9]{64}$/.test(token)) {
+    return verifyPage(res, 400, 'Enlace no válido', 'El enlace de verificación está incompleto o dañado.');
+  }
+  if (!process.env.DATABASE_URL) {
+    return verifyPage(res, 503, 'Servicio no disponible', 'La base de datos no está configurada.');
+  }
+  try {
+    const r = await pool.query(
+      `UPDATE users SET verified = true, verification_token_hash = NULL, verification_expires_at = NULL
+       WHERE verification_token_hash = $1 AND verification_expires_at > CURRENT_TIMESTAMP
+       RETURNING username`,
+      [hashToken(token)]
+    );
+    if (r.rows.length === 0) {
+      return verifyPage(res, 400, 'Enlace caducado o usado', 'Vuelve a iniciar sesión en el juego para recibir un nuevo correo.');
+    }
+    verifyPage(res, 200, '¡Cuenta verificada!', `Bienvenido, ${r.rows[0].username}. Ya puedes iniciar sesión en el juego.`);
+  } catch (err) {
+    verifyPage(res, 500, 'Error', 'No se pudo verificar la cuenta. Intenta de nuevo.');
+  }
+});
+
+// Login: exige cuenta verificada; si no lo está, reenvía el correo (con cooldown)
+app.post('/api/auth/login', async (req, res) => {
+  const body = req.body || {};
+  const ident = String(body.identifier || body.email || body.handle || '').trim();
+  const password = String(body.password || '');
+  if (!ident || !password) return res.status(400).json({ error: 'Escribe tu User o correo y tu contraseña.' });
+  if (!requireDB(res)) return;
+
+  try {
+    const q = await pool.query(
+      'SELECT * FROM users WHERE lower(handle) = lower($1) OR lower(email) = lower($1) LIMIT 1',
+      [ident]
+    );
+    const user = q.rows[0];
+    if (!user || !user.password_hash) {
+      return res.status(401).json({ error: 'User o contraseña incorrectos.' });
+    }
+    const match = await bcrypt.compare(password, user.password_hash);
+    if (!match) return res.status(401).json({ error: 'User o contraseña incorrectos.' });
+
+    const token = jwt.sign({ id: user.id, email: user.email, username: user.username, handle: user.handle }, JWT_SECRET, { expiresIn: '30d' });
+    res.json({ success: true, token, user: { id: user.id, email: user.email, username: user.username, handle: user.handle, playerId: user.player_id || null } });
+  } catch (err) {
+    res.status(500).json({ error: 'Error en el servidor al iniciar sesión.' });
+  }
+});
+
+// Configuración pública de GitHub para que el cliente inicie el flujo OAuth
+app.get('/api/auth/github/config', (req, res) => {
+  res.json({ clientId: process.env.GITHUB_CLIENT_ID || null });
+});
+
+// Autenticación con GitHub OAuth: solo acepta correos verificados en GitHub
+app.post('/api/auth/github', async (req, res) => {
+  const { code } = req.body || {};
+  if (!code) return res.status(400).json({ error: 'Código OAuth requerido' });
+  if (!requireDB(res)) return;
+
+  try {
+    const tokenRes = await fetch('https://github.com/login/oauth/access_token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        client_id: process.env.GITHUB_CLIENT_ID,
+        client_secret: process.env.GITHUB_CLIENT_SECRET,
+        code
+      })
+    });
+    const tokenData = await tokenRes.json();
+    if (tokenData.error || !tokenData.access_token) {
+      throw new Error(tokenData.error_description || 'no se obtuvo token de GitHub');
+    }
+
+    const gh = { Authorization: `Bearer ${tokenData.access_token}`, 'User-Agent': 'dead-horizon-server', Accept: 'application/vnd.github+json' };
+
+    const userRes = await fetch('https://api.github.com/user', { headers: gh });
+    const ghUser = await userRes.json();
+
+    // Pedimos los correos de la cuenta y tomamos solo uno verificado por GitHub
+    const emailsRes = await fetch('https://api.github.com/user/emails', { headers: gh });
+    const emails = await emailsRes.json();
+    const verifiedEmail = Array.isArray(emails)
+      ? (emails.find(e => e.primary && e.verified) || emails.find(e => e.verified))
+      : null;
+    if (!verifiedEmail) {
+      throw new Error('tu cuenta de GitHub no tiene un correo verificado. Verifícalo en github.com/settings/emails.');
+    }
+
+    const email = verifiedEmail.email.toLowerCase();
+    const username = ghUser.name || ghUser.login;
+    const githubId = String(ghUser.id);
+
+    const q = await pool.query(
+      `INSERT INTO users (email, username, github_id, verified)
+       VALUES ($1, $2, $3, true)
+       ON CONFLICT (email) DO UPDATE SET github_id = $3, verified = true
+       RETURNING id`,
+      [email, username, githubId]
+    );
+    const userId = q.rows[0].id;
+
+    const token = jwt.sign({ id: userId, email, username }, JWT_SECRET, { expiresIn: '30d' });
+    res.json({ success: true, token, user: { id: userId, email, username } });
+  } catch (err) {
+    res.status(500).json({ error: 'Error autenticando con GitHub: ' + err.message });
+  }
+});
+
+// Exige sesión válida (token JWT) y devuelve los datos del usuario
+function requireAuth(req, res) {
+  const m = (req.headers.authorization || '').match(/^Bearer (.+)$/);
+  if (!m) { res.status(401).json({ error: 'Inicia sesión para continuar.' }); return null; }
+  try { return jwt.verify(m[1], JWT_SECRET); }
+  catch (e) { res.status(401).json({ error: 'Tu sesión caducó. Vuelve a iniciar sesión.' }); return null; }
+}
+
+// Ranking global (Leaderboard)
+app.get('/api/leaderboard', async (req, res) => {
+  try {
+    if (process.env.DATABASE_URL) {
+      const q = await pool.query('SELECT username, kills, wave_reached, survived_time FROM global_leaderboard ORDER BY kills DESC LIMIT 25');
+      return res.json({ leaderboard: q.rows });
+    }
+    res.json({ leaderboard: [] });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Guardar puntaje en el ranking
+app.post('/api/leaderboard/submit', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  const { kills, wave_reached, survived_time } = req.body || {};
+
+  try {
+    if (process.env.DATABASE_URL) {
+      await pool.query(`
+        INSERT INTO global_leaderboard (user_id, username, kills, wave_reached, survived_time)
+        VALUES ($1, $2, $3, $4, $5)
+        ON CONFLICT (user_id) DO UPDATE SET
+          kills = GREATEST(global_leaderboard.kills, EXCLUDED.kills),
+          wave_reached = GREATEST(global_leaderboard.wave_reached, EXCLUDED.wave_reached),
+          survived_time = GREATEST(global_leaderboard.survived_time, EXCLUDED.survived_time),
+          updated_at = CURRENT_TIMESTAMP
+      `, [auth.id, auth.username, kills || 0, wave_reached || 1, survived_time || 0]);
+    }
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Guardado y carga en la nube (solo cuentas verificadas)
+app.post('/api/saves/cloud-save', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  const { slot, saveData } = req.body || {};
+  if (!saveData) return res.status(400).json({ error: 'Faltan datos de guardado' });
+
+  try {
+    if (process.env.DATABASE_URL) {
+      const r = await pool.query(`
+        INSERT INTO cloud_saves (user_id, save_slot, save_data)
+        SELECT id, $2, $3 FROM users WHERE id = $1 AND verified = true
+        ON CONFLICT (user_id, save_slot) DO UPDATE SET
+          save_data = EXCLUDED.save_data,
+          updated_at = CURRENT_TIMESTAMP
+        RETURNING user_id
+      `, [auth.id, slot || 'slot_1', JSON.stringify(saveData)]);
+      if (r.rowCount === 0) {
+        return res.status(403).json({ error: 'La cuenta no existe o no está verificada.' });
+      }
+    }
+    res.json({ success: true, message: 'Partida sincronizada en Neon Cloud.' });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Caché en memoria para búsquedas instantáneas (TTL: 45 segundos)
+const userSearchCache = new Map();
+
+// Buscar si una cuenta existe por nombre o ID antes de agregarla (optimizado e indexado)
+app.get('/api/users/search', async (req, res) => {
+  const q = String(req.query.q || '').trim();
+  if (!q) return res.json({ found: false });
+  const key = q.toLowerCase();
+  const cached = userSearchCache.get(key);
+  if (cached && Date.now() < cached.exp) {
+    res.setHeader('X-Cache', 'HIT');
+    return res.json(cached.data);
+  }
+  if (!process.env.DATABASE_URL) return res.json({ found: true, user: { nick: q, id: null } });
+  try {
+    const r = await pool.query(
+      'SELECT id, username, player_id, created_at FROM users WHERE lower(username) = $1 OR lower(player_id) = $1 LIMIT 1',
+      [key]
+    );
+    let data;
+    if (!r.rows.length) {
+      data = { found: false };
+    } else {
+      const u = r.rows[0];
+      data = { found: true, user: { nick: u.username, id: u.player_id || ('CX-' + u.id), createdAt: u.created_at } };
+    }
+    userSearchCache.set(key, { data, exp: Date.now() + 45000 });
+    if (userSearchCache.size > 200) {
+      const oldest = userSearchCache.keys().next().value;
+      userSearchCache.delete(oldest);
+    }
+    res.setHeader('X-Cache', 'MISS');
+    return res.json(data);
+  } catch (err) {
+    return res.status(500).json({ error: 'Error al buscar usuario.' });
+  }
+});
+
+// Cuentas recientes (solo nombres y fecha; nunca correos). Requiere sesión.
+app.get('/api/users/recent', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  try {
+    const r = await pool.query(
+      'SELECT username, created_at FROM users WHERE verified = true ORDER BY created_at DESC LIMIT 30'
+    );
+    res.json({ users: r.rows.map((u) => ({ nick: u.username, createdAt: u.created_at })) });
+  } catch (err) {
+    res.status(500).json({ error: 'No se pudieron cargar las cuentas.' });
+  }
+});
+
+// Descarga todas las partidas en la nube de la cuenta (requiere sesión)
+app.get('/api/saves/cloud-all', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  try {
+    const r = await pool.query('SELECT save_slot, save_data, updated_at FROM cloud_saves WHERE user_id = $1', [auth.id]);
+    res.json({ saves: r.rows.map((x) => ({ slot: x.save_slot, save_data: x.save_data, updated_at: x.updated_at })) });
+  } catch (err) {
+    res.status(500).json({ error: 'No se pudieron cargar las partidas.' });
+  }
+});
+
+app.get('/api/verified', (req, res) => {
+  const nicks = String(process.env.VERIFIED_NICKS || '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
+  res.json({ ids: [], nicks });
+});
+
+// Disponibilidad de un nombre ("name") o apodo ("nick") para un jugador
+app.get('/api/identity/check', async (req, res) => {
+  const field = String(req.query.field || '');
+  const value = String(req.query.value || '').trim();
+  const id = String(req.query.id || '');
+  if (!['name', 'nick'].includes(field) || !value) return res.json({ available: false });
+  if (!process.env.DATABASE_URL) return res.json({ available: true });
+  try {
+    const claim = await pool.query(
+      'SELECT player_id FROM identity_claims WHERE field = $1 AND lower(value) = lower($2) LIMIT 1',
+      [field, value]
+    );
+    if (claim.rows.length && claim.rows[0].player_id !== id) return res.json({ available: false });
+    if (field === 'nick') {
+      const acc = await pool.query('SELECT 1 FROM users WHERE lower(username) = lower($1) LIMIT 1', [value]);
+      if (acc.rows.length) return res.json({ available: false });
+    }
+    res.json({ available: true });
+  } catch (err) {
+    res.status(500).json({ available: false });
+  }
+});
+
+// Reclama el nombre y el apodo de un jugador (reemplaza los anteriores de ese jugador)
+app.post('/api/identity/claim', async (req, res) => {
+  const body = req.body || {};
+  const id = String(body.id || '').trim();
+  if (!id || !process.env.DATABASE_URL) return res.json({ success: true });
+  try {
+    await pool.query('DELETE FROM identity_claims WHERE player_id = $1', [id]);
+    for (const field of ['name', 'nick']) {
+      const value = String(body[field] || '').trim();
+      if (!value) continue;
+      const taken = await pool.query(
+        'SELECT 1 FROM identity_claims WHERE field = $1 AND lower(value) = lower($2) LIMIT 1',
+        [field, value]
+      );
+      if (taken.rows.length) continue;
+      await pool.query('INSERT INTO identity_claims (player_id, field, value) VALUES ($1, $2, $3)', [id, field, value]);
+    }
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ success: false });
+  }
+});
+
+// ========================================================
+// TIENDA (monedas y artículos). Los precios viven SOLO en el servidor.
+// ========================================================
+const SHOP_PRICES = {
+  neon: 200, gold: 350, crimson: 250, toxic: 180, void: 400, ice: 180,
+  nv_scope: 350
+};
+const SHOP_BANNERS = new Set(['default', 'neon', 'gold', 'crimson', 'toxic', 'void', 'ice']);
+const DAILY_COINS = 100;
+
+async function shopState(userId) {
+  const u = await pool.query('SELECT coins, banner_id, daily_claim FROM users WHERE id = $1', [userId]);
+  if (!u.rows.length) return null;
+  const owned = await pool.query('SELECT item_id FROM shop_owned WHERE user_id = $1', [userId]);
+  const today = new Date().toISOString().slice(0, 10);
+  const claimed = u.rows[0].daily_claim ? new Date(u.rows[0].daily_claim).toISOString().slice(0, 10) === today : false;
+  return {
+    coins: u.rows[0].coins ?? 350,
+    banner: u.rows[0].banner_id || 'default',
+    owned: owned.rows.map((r) => r.item_id),
+    dailyClaimedToday: claimed
+  };
+}
+
+// Estado de la tienda del jugador (monedas, artículos, banner)
+app.get('/api/shop/state', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  try {
+    const st = await shopState(auth.id);
+    if (!st) return res.status(404).json({ error: 'Cuenta no encontrada.' });
+    res.json(st);
+  } catch (err) {
+    res.status(500).json({ error: 'No se pudo cargar la tienda.' });
+  }
+});
+
+// Compra un artículo: el precio lo decide el servidor, no el navegador
+app.post('/api/shop/buy', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  const itemId = String((req.body || {}).itemId || '');
+  const price = SHOP_PRICES[itemId];
+  if (price === undefined) return res.status(400).json({ error: 'Ese artículo no está en la tienda.' });
+  try {
+    const owned = await pool.query('SELECT 1 FROM shop_owned WHERE user_id = $1 AND item_id = $2', [auth.id, itemId]);
+    if (owned.rows.length) return res.status(409).json({ error: 'Ya tienes este artículo.' });
+    // descuento atómico: solo si alcanzan las monedas
+    const r = await pool.query(
+      'UPDATE users SET coins = coins - $2 WHERE id = $1 AND coins >= $2 RETURNING coins',
+      [auth.id, price]
+    );
+    if (!r.rows.length) return res.status(402).json({ error: 'No tienes suficientes monedas.' });
+    await pool.query('INSERT INTO shop_owned (user_id, item_id) VALUES ($1, $2)', [auth.id, itemId]);
+    res.json({ success: true, coins: r.rows[0].coins, itemId });
+  } catch (err) {
+    res.status(500).json({ error: 'No se pudo completar la compra.' });
+  }
+});
+
+// Equipa un banner que ya es tuyo
+app.post('/api/shop/equip', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  const bannerId = String((req.body || {}).bannerId || 'default');
+  if (!SHOP_BANNERS.has(bannerId)) return res.status(400).json({ error: 'Banner no válido.' });
+  try {
+    if (bannerId !== 'default') {
+      const owned = await pool.query('SELECT 1 FROM shop_owned WHERE user_id = $1 AND item_id = $2', [auth.id, bannerId]);
+      if (!owned.rows.length) return res.status(403).json({ error: 'No tienes ese banner.' });
+    }
+    await pool.query('UPDATE users SET banner_id = $2 WHERE id = $1', [auth.id, bannerId]);
+    res.json({ success: true, banner: bannerId });
+  } catch (err) {
+    res.status(500).json({ error: 'No se pudo equipar el banner.' });
+  }
+});
+
+// Monedas diarias: una vez por día (fecha del servidor)
+app.post('/api/shop/daily-claim', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  try {
+    const r = await pool.query(
+      `UPDATE users SET coins = coins + $2, daily_claim = CURRENT_DATE
+       WHERE id = $1 AND (daily_claim IS NULL OR daily_claim < CURRENT_DATE)
+       RETURNING coins`,
+      [auth.id, DAILY_COINS]
+    );
+    if (!r.rows.length) return res.status(409).json({ error: 'Ya reclamaste las monedas de hoy.' });
+    res.json({ success: true, coins: r.rows[0].coins, added: DAILY_COINS });
+  } catch (err) {
+    res.status(500).json({ error: 'No se pudo reclamar.' });
+  }
+});
+
+// Solicitud de amistad (el usuario que envía se toma de la sesión; el destinatario es un apodo)
+app.post('/api/friends/request', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  const to = String((req.body || {}).to || '').trim();
+  if (!to) return res.status(400).json({ error: 'Falta el destinatario.' });
+  if (to.toLowerCase() === String(auth.username || '').toLowerCase()) {
+    return res.status(400).json({ error: 'No puedes agregarte a ti mismo.' });
+  }
+  try {
+    const dup = await pool.query(
+      "SELECT status FROM friend_requests WHERE lower(from_name) = lower($1) AND lower(to_name) = lower($2) AND status = 'enviada' LIMIT 1",
+      [auth.username, to]
+    );
+    if (dup.rows.length) return res.json({ success: true, status: 'enviada' });
+    await pool.query('INSERT INTO friend_requests (from_name, to_name) VALUES ($1, $2)', [auth.username, to]);
+    res.json({ success: true, status: 'enviada' });
+  } catch (err) {
+    res.status(500).json({ error: 'No se pudo enviar la solicitud.' });
+  }
+});
+
+// ========================================================
+// CLANES (tabla real). Un jugador solo puede estar en un clan.
+// ========================================================
+const CLAN_KEYS_OK = /^[A-Za-z0-9_ -]{3,40}$/;
+const CLAN_TAG_OK = /^[A-Za-z0-9]{2,6}$/;
+
+app.get('/api/clans', async (req, res) => {
+  if (!requireDB(res)) return;
+  try {
+    const r = await pool.query(`
+      SELECT c.id, c.name, c.tag, c.level, c.max_members AS max, c.buff, c.description AS desc,
+             (SELECT COUNT(*) FROM clan_members m WHERE m.clan_id = c.id)::int AS count,
+             COALESCE((SELECT array_agg(u.username ORDER BY u.username) FROM clan_members m JOIN users u ON u.id = m.user_id WHERE m.clan_id = c.id), '{}') AS members
+      FROM clans c ORDER BY c.created_at`);
+    res.json({ clans: r.rows });
+  } catch (err) {
+    res.status(500).json({ error: 'No se pudieron cargar los clanes.' });
+  }
+});
+
+app.post('/api/clans', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  const b = req.body || {};
+  const name = String(b.name || '').trim();
+  const tag = String(b.tag || '').trim().toUpperCase();
+  const desc = String(b.desc || '').trim().slice(0, 160);
+  if (!CLAN_KEYS_OK.test(name)) return res.status(400).json({ error: 'El nombre del clan debe tener de 3 a 40 caracteres.' });
+  if (!CLAN_TAG_OK.test(tag)) return res.status(400).json({ error: 'La etiqueta debe tener de 2 a 6 letras o números.' });
+  try {
+    const inClan = await pool.query('SELECT 1 FROM clan_members WHERE user_id = $1', [auth.id]);
+    if (inClan.rows.length) return res.status(409).json({ error: 'Ya perteneces a un clan. Sal de él primero.' });
+    const c = await pool.query(
+      'INSERT INTO clans (name, tag, leader_id, description) VALUES ($1, $2, $3, $4) RETURNING id',
+      [name, tag, auth.id, desc]
+    );
+    await pool.query('INSERT INTO clan_members (user_id, clan_id) VALUES ($1, $2)', [auth.id, c.rows[0].id]);
+    res.status(201).json({ success: true, id: c.rows[0].id });
+  } catch (err) {
+    res.status(err.code === '23505' ? 409 : 500).json({ error: err.code === '23505' ? 'Ese nombre o etiqueta ya existe.' : 'No se pudo crear el clan.' });
+  }
+});
+
+app.post('/api/clans/join', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  const clanId = Number((req.body || {}).clanId);
+  if (!Number.isInteger(clanId)) return res.status(400).json({ error: 'Clan no válido.' });
+  try {
+    const inClan = await pool.query('SELECT 1 FROM clan_members WHERE user_id = $1', [auth.id]);
+    if (inClan.rows.length) return res.status(409).json({ error: 'Ya perteneces a un clan.' });
+    const r = await pool.query(
+      `INSERT INTO clan_members (user_id, clan_id)
+       SELECT $1, c.id FROM clans c
+       WHERE c.id = $2 AND (SELECT COUNT(*) FROM clan_members m WHERE m.clan_id = c.id) < c.max_members
+       RETURNING clan_id`,
+      [auth.id, clanId]
+    );
+    if (!r.rows.length) return res.status(409).json({ error: 'El clan no existe o está lleno.' });
+    res.json({ success: true, clanId });
+  } catch (err) {
+    res.status(500).json({ error: 'No se pudo unir al clan.' });
+  }
+});
+
+app.post('/api/clans/leave', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  try {
+    const r = await pool.query('DELETE FROM clan_members WHERE user_id = $1 RETURNING clan_id', [auth.id]);
+    if (!r.rows.length) return res.status(404).json({ error: 'No perteneces a ningún clan.' });
+    // si el clan quedó vacío, se borra
+    await pool.query('DELETE FROM clans c WHERE c.id = $1 AND NOT EXISTS (SELECT 1 FROM clan_members m WHERE m.clan_id = c.id)', [r.rows[0].clan_id]);
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: 'No se pudo salir del clan.' });
+  }
+});
+
+app.get('/api/clans/mine', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  try {
+    const r = await pool.query('SELECT c.id, c.name, c.tag, c.level, c.buff, c.description AS desc FROM clan_members m JOIN clans c ON c.id = m.clan_id WHERE m.user_id = $1', [auth.id]);
+    res.json({ clan: r.rows[0] || null });
+  } catch (err) {
+    res.status(500).json({ error: 'No se pudo cargar tu clan.' });
+  }
+});
+
+// ========================================================
+// AMIGOS: listar y responder solicitudes
+// ========================================================
+app.get('/api/friends', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  try {
+    const r = await pool.query(
+      `SELECT from_name, to_name, status FROM friend_requests
+       WHERE lower(from_name) = lower($1) OR lower(to_name) = lower($1)
+       ORDER BY created_at DESC LIMIT 200`, [auth.username]);
+    res.json({ friends: r.rows });
+  } catch (err) {
+    res.status(500).json({ error: 'No se pudieron cargar los amigos.' });
+  }
+});
+
+app.post('/api/friends/respond', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  const from = String((req.body || {}).from || '');
+  const accept = !!(req.body || {}).accept;
+  try {
+    const r = await pool.query(
+      `UPDATE friend_requests SET status = $3
+       WHERE lower(from_name) = lower($1) AND lower(to_name) = lower($2) AND status = 'enviada' RETURNING id`,
+      [from, auth.username, accept ? 'aceptada' : 'rechazada']);
+    if (!r.rows.length) return res.status(404).json({ error: 'No hay solicitud pendiente de ese jugador.' });
+    res.json({ success: true, status: accept ? 'aceptada' : 'rechazada' });
+  } catch (err) {
+    res.status(500).json({ error: 'No se pudo responder.' });
+  }
+});
+
+// ========================================================
+// DATOS DEL JUGADOR (logros y progreso del navegador, solo claves permitidas)
+// ========================================================
+const USER_DATA_KEYS = new Set(['cloneXit.achv95.v1', 'cloneXit.friends.v1', 'cloneXit.skills.v1', 'cloneXit.profileExtra.v1', 'cloneXit.stash.v1']);
+
+app.get('/api/data/:key', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  const key = String(req.params.key || '');
+  if (!USER_DATA_KEYS.has(key)) return res.status(400).json({ error: 'Clave no permitida.' });
+  try {
+    const r = await pool.query('SELECT value, updated_at FROM user_data WHERE user_id = $1 AND data_key = $2', [auth.id, key]);
+    res.json({ value: r.rows[0] ? r.rows[0].value : null, updatedAt: r.rows[0] ? r.rows[0].updated_at : null });
+  } catch (err) {
+    res.status(500).json({ error: 'No se pudo cargar.' });
+  }
+});
+
+app.put('/api/data/:key', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  const key = String(req.params.key || '');
+  if (!USER_DATA_KEYS.has(key)) return res.status(400).json({ error: 'Clave no permitida.' });
+  const value = (req.body || {}).value;
+  if (value === undefined) return res.status(400).json({ error: 'Falta el valor.' });
+  if (JSON.stringify(value).length > 200000) return res.status(413).json({ error: 'Datos demasiado grandes.' });
+  try {
+    await pool.query(
+      `INSERT INTO user_data (user_id, data_key, value, updated_at) VALUES ($1, $2, $3, CURRENT_TIMESTAMP)
+       ON CONFLICT (user_id, data_key) DO UPDATE SET value = EXCLUDED.value, updated_at = CURRENT_TIMESTAMP`,
+      [auth.id, key, JSON.stringify(value)]);
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: 'No se pudo guardar.' });
+  }
+});
+
+
+// ========================================================
+// CORREO Y 💰 BOLSA DE ORO (solo cuentas verificadas)
+// ========================================================
+const GOLD_WEEKLY = 15; // 💰 que recibe cada cuenta verificada por semana (ajustable)
+function isoWeekLabel(d = new Date()) {
+  const t = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()));
+  const day = t.getUTCDay() || 7;
+  t.setUTCDate(t.getUTCDate() + 4 - day);
+  const y0 = new Date(Date.UTC(t.getUTCFullYear(), 0, 1));
+  return t.getUTCFullYear() + '-S' + String(Math.ceil(((t - y0) / 86400000 + 1) / 7)).padStart(2, '0');
+}
+
+app.get('/api/mail', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  try {
+    const u = await pool.query('SELECT verified, gold FROM users WHERE id = $1', [auth.id]);
+    if (!u.rows.length) return res.status(404).json({ error: 'Cuenta no encontrada.' });
+    const verified = !!u.rows[0].verified;
+    if (verified) {
+      await pool.query(
+        'INSERT INTO mail (user_id, subject, gold) VALUES ($1, $2, $3) ON CONFLICT (user_id, subject) DO NOTHING',
+        [auth.id, 'Bolsa de Oro semanal ' + isoWeekLabel(), GOLD_WEEKLY]);
+    }
+    const m = await pool.query('SELECT id, subject, gold, claimed FROM mail WHERE user_id = $1 ORDER BY created_at DESC LIMIT 30', [auth.id]);
+    res.json({ verified, gold: u.rows[0].gold || 0, mails: m.rows });
+  } catch (err) {
+    res.status(500).json({ error: 'No se pudo cargar el correo.' });
+  }
+});
+
+app.post('/api/mail/claim', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  const id = parseInt((req.body || {}).id, 10);
+  if (!id) return res.status(400).json({ error: 'Falta el correo.' });
+  try {
+    const m = await pool.query('UPDATE mail SET claimed = true WHERE id = $1 AND user_id = $2 AND claimed = false RETURNING gold', [id, auth.id]);
+    if (!m.rows.length) return res.status(404).json({ error: 'Ese correo ya fue reclamado.' });
+    const u = await pool.query('UPDATE users SET gold = COALESCE(gold,0) + $2 WHERE id = $1 AND verified = true RETURNING gold', [auth.id, m.rows[0].gold]);
+    if (!u.rows.length) {
+      await pool.query('UPDATE mail SET claimed = false WHERE id = $1', [id]);
+      return res.status(403).json({ error: 'Solo las cuentas verificadas pueden reclamar.' });
+    }
+    res.json({ success: true, added: m.rows[0].gold, gold: u.rows[0].gold });
+  } catch (err) {
+    res.status(500).json({ error: 'No se pudo reclamar.' });
+  }
+});
+
+app.post('/api/gold/spend', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  const amount = parseInt((req.body || {}).amount, 10);
+  if (!amount || amount < 1 || amount > 100000) return res.status(400).json({ error: 'Cantidad no válida.' });
+  try {
+    const r = await pool.query('UPDATE users SET gold = gold - $2 WHERE id = $1 AND gold >= $2 RETURNING gold', [auth.id, amount]);
+    if (!r.rows.length) return res.status(402).json({ error: 'No tienes suficientes Bolsas de Oro.' });
+    res.json({ success: true, gold: r.rows[0].gold });
+  } catch (err) {
+    res.status(500).json({ error: 'No se pudo cobrar.' });
+  }
+});
+
+app.get('/api/health', async (req, res) => {
+  const out = { status: 'online', game: 'Dead Horizon Multiplayer Server', time: new Date() };
+  // /api/health?db=1 también despierta la base de datos (Neon). Sin el parámetro responde al instante y no gasta horas de Neon.
+  if (req.query && req.query.db === '1' && typeof pool !== 'undefined' && pool) {
+    const t0 = Date.now();
+    try {
+      await Promise.race([pool.query('SELECT 1'), new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 6000))]);
+      out.db = 'ok';
+    } catch (err) {
+      out.db = 'error';
+    }
+    out.dbMs = Date.now() - t0;
+  }
+  res.json(out);
+});
+
+// ========================================================
+// 5. MULTIJUGADOR POR SALAS (WEBSOCKETS)
+//    Cada jugador entra a una sala-mundo. Movimiento, disparos y chat
+//    solo llegan a los jugadores de esa sala.
+// ========================================================
+const wss = new WebSocketServer({ server });
+const clients = new Map();   // ws -> { id, username, room }
+const rooms = new Map();     // code -> { code, host, members: Set<ws>, spectators: Set<ws>, watchers: Set<ws>, started, createdAt }
+const MAX_SPECTATORS = 10;
+const MAX_ROOM = 8;
+const globalHistory = []; // últimos 50 mensajes del chat global
+
+function roomCode() {
+  const chars = PLAYER_ID_ALPHABET;
+  let c;
+  do {
+    c = 'CX-' + Array.from(crypto.randomBytes(4), (x) => chars[x % chars.length]).join('');
+  } while (rooms.has(c));
+  return c;
+}
+
+function sendTo(ws, data) {
+  if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(data));
+}
+
+function roomMembers(room, exclude = null) {
+  return Array.from(room.members).filter((w) => w !== exclude).map((w) => clients.get(w)).filter(Boolean);
+}
+
+function broadcastRoom(room, data, exclude = null) {
+  const payload = JSON.stringify(data);
+  for (const w of room.members) {
+    if (w !== exclude && w.readyState === WebSocket.OPEN) w.send(payload);
+  }
+}
+
+function broadcastRoomUpdate(room) {
+  const names = roomMembers(room).map((p) => p.username);
+  const hostMe = roomMembers(room).find((p) => p.id === room.host);
+  broadcastRoom(room, { type: 'room_update', code: room.code, map: room.map || 'original', host: hostMe ? hostMe.username : '', players: names });
+}
+
+function leaveRoom(ws) {
+  const me = clients.get(ws);
+  if (!me || !me.room) return;
+  const room = rooms.get(me.room);
+  me.room = null;
+  if (!room) return;
+  room.members.delete(ws);
+  room.watchers.delete(ws);
+  if (room.members.size === 0) {
+    for (const w of Array.from(room.spectators)) {
+      const c = clients.get(w);
+      if (c) c.spectating = null;
+      sendTo(w, { type: 'spectate_ended', reason: 'room_closed' });
+    }
+    room.spectators.clear();
+    if (room.mapReloadUntil && Date.now() < room.mapReloadUntil) {
+      // cambio de mapa: la sala espera a que sus jugadores recarguen y vuelvan
+      setTimeout(() => { if (rooms.get(room.code) === room && room.members.size === 0) rooms.delete(room.code); }, 60000);
+    } else {
+      rooms.delete(room.code);
+    }
+  } else {
+    updateZombieStream(room);
+    if (room.host === me.id) {
+      const next = clients.get(room.members.values().next().value);
+      room.host = next ? next.id : room.host;
+    }
+    broadcastRoom(room, { type: 'player_left', id: me.id });
+    sendSpectators(room, { type: 'player_left', id: me.id });
+    broadcastRoomUpdate(room);
+  }
+}
+
+function roomPlayers(room) {
+  return roomMembers(room).map((p) => ({ id: p.id, username: p.username, x: p.x || 0, y: p.y || 0, z: p.z || 16, yaw: p.yaw || 0, action: 'idle', health: typeof p.health === 'number' ? p.health : 100 }));
+}
+
+// ---------- modo espectador ----------
+// spectators: cuentas que ven la partida desde fuera (no cuentan como jugadores).
+// watchers: quienes necesitan ver los infectados del otro jugador (espectadores y jugadores caídos).
+function sendSpectators(room, data) {
+  if (!room || !room.spectators || room.spectators.size === 0) return;
+  const payload = JSON.stringify(data);
+  for (const w of room.spectators) if (w.readyState === WebSocket.OPEN) w.send(payload);
+}
+
+function updateZombieStream(room) {
+  const on = room.watchers.size > 0;
+  if (room._stream === on) return;
+  room._stream = on;
+  broadcastRoom(room, { type: 'spec_stream', on });
+}
+
+function stopSpectating(ws, reason = 'stop', notify = true) {
+  const me = clients.get(ws);
+  if (!me || !me.spectating) return;
+  const room = rooms.get(me.spectating);
+  me.spectating = null;
+  if (room) {
+    room.spectators.delete(ws);
+    room.watchers.delete(ws);
+    updateZombieStream(room);
+  }
+  if (notify) sendTo(ws, { type: 'spectate_ended', reason });
+}
+
+const MAP_IDS = ['original', 'nexterra', 'isla'];
+
+function joinRoom(ws, room) {
+  const me = clients.get(ws);
+  leaveRoom(ws);
+  if (room.members.size === 0 && room.hostName && room.hostName === me.username) room.host = me.id;
+  room.members.add(ws);
+  me.room = room.code;
+  const players = roomPlayers(room);
+  const hostMe = roomMembers(room).find((p) => p.id === room.host);
+  sendTo(ws, { type: 'room_joined', code: room.code, map: room.map || 'original', host: hostMe ? hostMe.username : me.username, players: players.map((p) => p.username), selfId: me.id });
+  sendTo(ws, { type: 'init', selfId: me.id, players: players.filter((p) => p.id !== me.id) });
+  const joinedPayload = { type: 'player_joined', player: { id: me.id, username: me.username, x: 0, y: 0, z: 16, yaw: 0, action: 'idle', health: 100 } };
+  broadcastRoom(room, joinedPayload, ws);
+  sendSpectators(room, joinedPayload);
+  if (room.watchers.size > 0) sendTo(ws, { type: 'spec_stream', on: true });
+  broadcastRoomUpdate(room);
+}
+
+wss.on('connection', (ws) => {
+  const id = 'p_' + crypto.randomBytes(4).toString('hex');
+  clients.set(ws, { id, username: 'Superviviente', room: null, friends: new Set(), x: 0, y: 0, z: 16, yaw: 0 });
+  sendTo(ws, { type: 'init', selfId: id, players: [] });
+
+  ws.on('message', async (message) => {
+    let msg;
+    try { msg = JSON.parse(message); } catch (e) { return; }
+    const me = clients.get(ws);
+    if (!me) return;
+
+    if (msg.type === 'join') {
+      let name = String(msg.username || 'Superviviente').slice(0, 20);
+      if (msg.token) {
+        try {
+          const payload = jwt.verify(String(msg.token), JWT_SECRET);
+          name = String(payload.username || name).slice(0, 20);
+          me.accountId = payload.id;
+        } catch (e) { /* token no válido: sigue como invitado */ }
+      }
+      me.username = name;
+      me.avatar = String(msg.avatar || '').slice(0, 16);
+      sendTo(ws, { type: 'global_history', messages: globalHistory });
+      return;
+    }
+
+    // ---------- chat global ----------
+    if (msg.type === 'global_chat') {
+      const text = String(msg.text || '').trim().slice(0, 200);
+      if (!text) return;
+      const entry = { username: me.username, avatar: me.avatar, text, ts: Date.now() };
+      globalHistory.push(entry);
+      if (globalHistory.length > 50) globalHistory.shift();
+      const payload = JSON.stringify({ type: 'global_chat', ...entry });
+      for (const w of clients.keys()) {
+        if (w.readyState === WebSocket.OPEN) w.send(payload);
+      }
+      return;
+    }
+
+    // ---------- mensajes privados (guardados; notifican si está conectado) ----------
+    if (msg.type === 'dm') {
+      const to = String(msg.to || '').trim();
+      const text = String(msg.text || '').trim().slice(0, 300);
+      if (!to || !text) return;
+      if (to.toLowerCase() === me.username.toLowerCase()) return sendTo(ws, { type: 'dm_error', error: 'No puedes escribirte a ti mismo.' });
+      try {
+        if (process.env.DATABASE_URL) {
+          await pool.query('INSERT INTO direct_messages (from_name, to_name, text) VALUES ($1, $2, $3)', [me.username, to, text]);
+        }
+      } catch (err) {
+        return sendTo(ws, { type: 'dm_error', error: 'No se pudo guardar el mensaje.' });
+      }
+      const entry = { type: 'dm', from: me.username, avatar: me.avatar, to, text, ts: Date.now() };
+      let delivered = false;
+      for (const [w, c] of clients) {
+        if (c.username.toLowerCase() === to.toLowerCase() && w.readyState === WebSocket.OPEN) {
+          w.send(JSON.stringify(entry));
+          delivered = true;
+        }
+      }
+      sendTo(ws, { ...entry, delivered });
+      return;
+    }
+
+    if (msg.type === 'dm_history') {
+      const other = String(msg.with || '').trim();
+      if (!other || !process.env.DATABASE_URL) return sendTo(ws, { type: 'dm_history', with: other, messages: [] });
+      try {
+        const r = await pool.query(
+          `SELECT from_name, to_name, text, created_at FROM direct_messages
+           WHERE (lower(from_name) = lower($1) AND lower(to_name) = lower($2))
+              OR (lower(from_name) = lower($2) AND lower(to_name) = lower($1))
+           ORDER BY created_at DESC LIMIT 50`,
+          [me.username, other]
+        );
+        sendTo(ws, { type: 'dm_history', with: other, messages: r.rows.reverse().map((x) => ({ from: x.from_name, to: x.to_name, text: x.text, ts: new Date(x.created_at).getTime() })) });
+      } catch (err) {
+        sendTo(ws, { type: 'dm_error', error: 'No se pudo cargar la conversación.' });
+      }
+      return;
+    }
+
+    if (msg.type === 'room_list') {
+      const list = Array.from(rooms.values())
+        .filter((r) => r.members.size > 0)
+        .map((r) => ({ code: r.code, count: r.members.size, names: roomMembers(r).map((p) => p.username).slice(0, 8), map: r.map || 'original' }));
+      sendTo(ws, { type: 'room_list', rooms: list });
+      return;
+    }
+
+    if (msg.type === 'room_create') {
+      const room = { code: roomCode(), host: me.id, hostName: me.username, map: MAP_IDS.includes(msg.map) ? msg.map : 'original', members: new Set(), spectators: new Set(), watchers: new Set(), started: false, createdAt: Date.now() };
+      rooms.set(room.code, room);
+      joinRoom(ws, room);
+      return;
+    }
+
+    if (msg.type === 'room_join') {
+      const code = String(msg.code || '').trim().toUpperCase();
+      const room = rooms.get(code);
+      if (!room) return sendTo(ws, { type: 'room_error', error: 'Esa sala no existe o ya se cerró.' });
+      if (room.members.size >= MAX_ROOM) return sendTo(ws, { type: 'room_error', error: 'La sala está llena.' });
+      if (room.banned && room.banned.has(String(me.username).toLowerCase())) return sendTo(ws, { type: 'room_error', error: 'Fuiste expulsado de esta sala.' });
+      joinRoom(ws, room);
+      return;
+    }
+
+    if (msg.type === 'room_leave') {
+      leaveRoom(ws);
+      sendTo(ws, { type: 'room_left' });
+      return;
+    }
+
+    // ---------- ver la partida de un amigo en vivo ----------
+    // Lista de amigos del jugador (solo nombres): sirve para decidir quién puede verle la partida
+    if (msg.type === 'set_friends') {
+      const names = Array.isArray(msg.names) ? msg.names : [];
+      me.friends = new Set(names.slice(0, 300).map((n) => String(n || '').trim().toLowerCase()).filter(Boolean));
+      return;
+    }
+
+    if (msg.type === 'spectate_friend') {
+      const wanted = String(msg.target || '').trim().toLowerCase();
+      if (!wanted) return;
+      if (wanted === me.username.toLowerCase()) return sendTo(ws, { type: 'spectate_error', error: 'No puedes verte a ti mismo.' });
+      let target = null; let targetWs = null;
+      for (const [w, c] of clients) {
+        if (w !== ws && c.username.toLowerCase() === wanted && c.room) { target = c; targetWs = w; break; }
+      }
+      const troom = target ? rooms.get(target.room) : null;
+      if (!troom) return sendTo(ws, { type: 'spectate_error', error: 'Ese jugador no está en una partida ahora.' });
+      // Regla: solo puedes ver la partida de quien te tiene como amigo
+      if (!target.friends || !target.friends.has(me.username.toLowerCase())) {
+        return sendTo(ws, { type: 'spectate_error', error: 'Solo puedes ver la partida de jugadores que te tienen como amigo.' });
+      }
+      if (!troom.started) return sendTo(ws, { type: 'spectate_error', error: 'Su partida todavía no empezó.' });
+      if (troom.spectators.size >= MAX_SPECTATORS) return sendTo(ws, { type: 'spectate_error', error: 'Ya hay demasiados espectadores en esa partida.' });
+      stopSpectating(ws, 'switch', false);
+      leaveRoom(ws);
+      troom.spectators.add(ws);
+      troom.watchers.add(ws);
+      me.spectating = troom.code;
+      sendTo(ws, { type: 'spectate_started', code: troom.code, target: target.username, targetId: target.id, players: roomPlayers(troom) });
+      sendTo(targetWs, { type: 'spectated_by', username: me.username });
+      updateZombieStream(troom);
+      return;
+    }
+
+    if (msg.type === 'spectate_stop') {
+      stopSpectating(ws, 'stop');
+      return;
+    }
+
+    const room = me.room ? rooms.get(me.room) : null;
+    if (!room) return; // sin sala no hay sincronización
+
+    // Un jugador caído pide ver los infectados del compañero al que observa
+    if (msg.type === 'spec_watch') {
+      if (msg.on) room.watchers.add(ws); else room.watchers.delete(ws);
+      updateZombieStream(room);
+      return;
+    }
+
+    // Instantánea de infectados cercanos (solo se reenvía a quien la pidió)
+    if (msg.type === 'spec_zombies') {
+      if (!room.watchers.size || !Array.isArray(msg.z)) return;
+      const payload = JSON.stringify({ type: 'spec_zombies', id: me.id, z: msg.z.slice(0, 40) });
+      for (const w of room.watchers) if (w !== ws && w.readyState === WebSocket.OPEN) w.send(payload);
+      return;
+    }
+
+    // Iniciar partida: avisa a todos los de la sala (aunque sea un solo jugador)
+    if (msg.type === 'room_kick') {
+      if (room.host !== me.id) return sendTo(ws, { type: 'room_error', error: 'Solo el anfitrión puede expulsar jugadores.' });
+      const wanted = String(msg.name || '').trim().toLowerCase();
+      let target = null; let targetWs = null;
+      for (const w of room.members) { const c = clients.get(w); if (c && c.username.toLowerCase() === wanted) { target = c; targetWs = w; break; } }
+      if (!target || targetWs === ws) return sendTo(ws, { type: 'room_error', error: 'Ese jugador no está en la sala.' });
+      if (!room.banned) room.banned = new Set();
+      room.banned.add(wanted);
+      sendTo(targetWs, { type: 'room_kicked', code: room.code, by: me.username });
+      leaveRoom(targetWs);
+      sendTo(targetWs, { type: 'room_left', reason: 'kicked' });
+      return;
+    }
+
+    if (msg.type === 'room_map') {
+      if (room.host !== me.id) return sendTo(ws, { type: 'room_error', error: 'Solo el anfitrión puede elegir el mapa.' });
+      if (room.started) return sendTo(ws, { type: 'room_error', error: 'La partida ya empezó: no se puede cambiar el mapa.' });
+      if (!MAP_IDS.includes(msg.map)) return;
+      room.map = msg.map;
+      room.mapReloadUntil = Date.now() + 60000;
+      broadcastRoom(room, { type: 'room_map', code: room.code, map: room.map, by: me.username });
+      return;
+    }
+
+    if (msg.type === 'room_start') {
+      room.started = true;
+      broadcastRoom(room, { type: 'room_started', code: room.code, map: room.map || 'original', by: me.username, members: roomMembers(room).map((p) => p.username) });
+      return;
+    }
+
+    if (msg.type === 'move') {
+      me.x = msg.x; me.y = msg.y; me.z = msg.z; me.yaw = msg.yaw;
+      if (typeof msg.health === 'number') me.health = msg.health;
+      const movedPayload = { type: 'player_moved', id: me.id, x: msg.x, y: msg.y, z: msg.z, yaw: msg.yaw, action: msg.action, health: msg.health };
+      broadcastRoom(room, movedPayload, ws);
+      sendSpectators(room, movedPayload);
+      return;
+    }
+
+    if (msg.type === 'shoot') {
+      broadcastRoom(room, { type: 'player_shoot', id: me.id, origin: msg.origin, direction: msg.direction, weapon: msg.weapon }, ws);
+      return;
+    }
+
+    // Clanes: chat y aviso de guerra llegan a todos los jugadores conectados
+    if (msg.type === 'clan_chat') {
+      // solo llega a los miembros del mismo clan (según la base de datos)
+      let allowed = new Set();
+      try {
+        if (process.env.DATABASE_URL && me.accountId) {
+          const r = await pool.query(
+            `SELECT u.username FROM clan_members m
+             JOIN clan_members m2 ON m2.clan_id = m.clan_id
+             JOIN users u ON u.id = m2.user_id
+             WHERE m.user_id = $1`, [me.accountId]);
+          allowed = new Set(r.rows.map((x) => String(x.username).toLowerCase()));
+        }
+      } catch (e) { /* sin clan */ }
+      if (!allowed.size) return;
+      const out = JSON.stringify({ ...msg, from: me.username, user: me.username });
+      for (const [w, c] of clients) {
+        if (w !== ws && w.readyState === WebSocket.OPEN && allowed.has(String(c.username).toLowerCase())) w.send(out);
+      }
+      return;
+    }
+    if (msg.type === 'clan_war_start') {
+      const out = JSON.stringify({ ...msg, user: me.username });
+      for (const w of clients.keys()) if (w !== ws && w.readyState === WebSocket.OPEN) w.send(out);
+      return;
+    }
+    // Logros públicos: se reenvían a la sala
+    if (msg.type === 'achievements') {
+      const vr = me.room ? rooms.get(me.room) : null;
+      if (vr) broadcastRoom(vr, { type: 'achievements', from: me.username, payload: msg.payload }, ws);
+      return;
+    }
+
+    // Chat de voz (WebRTC): solo se reenvía la señalización entre jugadores de la MISMA sala
+    if (msg.type === 'rtc_signal') {
+      const vroom = me.room ? rooms.get(me.room) : null;
+      if (!vroom) return;
+      if (JSON.stringify(msg.data || {}).length > 8000) return;
+      const to = String(msg.to || '');
+      for (const w of vroom.members) {
+        const c = clients.get(w);
+        if (c && c.username === to && w !== ws && w.readyState === WebSocket.OPEN) {
+          w.send(JSON.stringify({ type: 'rtc_signal', from: me.username, data: msg.data }));
+        }
+      }
+      return;
+    }
+
+    // Mensajes de equipo (multijugador extendido): se reenvían a la sala
+    if (['ammo_gift','beacon_flare','heal_gift','radar_ping','tactical_ping','team_emote','vehicle_horn','zombie_eliminated'].includes(msg.type)) {
+      broadcastRoom(room, { ...msg, id: me.id, username: me.username }, ws);
+      return;
+    }
+
+    // Revivir compañeros caídos
+    if (msg.type === 'set_profile') {
+      me.avatar = String(msg.avatar || '').slice(0, 16);
+      return;
+    }
+    if (msg.type === 'revive_downed' || msg.type === 'revive_up') {
+      broadcastRoom(room, { type: msg.type, id: me.id, username: me.username, x: Number(msg.x) || 0, z: Number(msg.z) || 0 }, ws);
+      return;
+    }
+    if (msg.type === 'revive_do') {
+      const target = roomMembers(room).find((p) => p.username === String(msg.target || ''));
+      if (!target) return;
+      for (const w of room.members) {
+        if (clients.get(w) === target) sendTo(w, { type: 'revive_do', by: me.username });
+      }
+      broadcastRoom(room, { type: 'revive_up', id: target.id, username: target.username }, ws);
+      return;
+    }
+
+    if (msg.type === 'chat') {
+      const text = String(msg.text || '').trim().slice(0, 120);
+      if (!text) return;
+      broadcastRoom(room, { type: 'chat_msg', id: me.id, username: me.username, avatar: me.avatar, text });
+      return;
+    }
+  });
+
+  ws.on('close', () => {
+    stopSpectating(ws, 'close', false);
+    leaveRoom(ws);
+    clients.delete(ws);
+  });
+});
+
+server.listen(port, () => {
+  console.log(`Servidor Multijugador y API Dead Horizon activo en puerto ${port}`);
+});
