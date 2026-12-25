@@ -1,4 +1,5 @@
 const express = require('express');
+const { validateLeaderboardSubmission, validateCloudSave } = require('./server-input-guards.cjs');
 const cors = require('cors');
 const http = require('http');
 const crypto = require('crypto');
@@ -561,14 +562,13 @@ function requireAuth(req, res) {
 
 // Ranking global (Leaderboard)
 app.get('/api/leaderboard', async (req, res) => {
+  if (!requireDB(res)) return;
   try {
-    if (process.env.DATABASE_URL) {
-      const q = await pool.query('SELECT username, kills, wave_reached, survived_time FROM global_leaderboard ORDER BY kills DESC LIMIT 25');
-      return res.json({ leaderboard: q.rows });
-    }
-    res.json({ leaderboard: [] });
+    const q = await pool.query('SELECT username, kills, wave_reached, survived_time FROM global_leaderboard ORDER BY kills DESC, wave_reached DESC, survived_time DESC LIMIT 25');
+    return res.json({ leaderboard: q.rows });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('Error en /api/leaderboard:', err.message);
+    res.status(500).json({ error: 'No se pudo cargar el ranking.' });
   }
 });
 
@@ -576,20 +576,22 @@ app.get('/api/leaderboard', async (req, res) => {
 app.post('/api/leaderboard/submit', async (req, res) => {
   const auth = requireAuth(req, res);
   if (!auth) return;
-  const { kills, wave_reached, survived_time } = req.body || {};
+  if (!requireDB(res)) return;
+  const validation = validateLeaderboardSubmission(req.body);
+  if (!validation.ok) return res.status(400).json({ error: validation.error });
+  const { kills, wave_reached, survived_time } = validation.values;
 
   try {
-    if (process.env.DATABASE_URL) {
-      await pool.query(`
-        INSERT INTO global_leaderboard (user_id, username, kills, wave_reached, survived_time)
-        VALUES ($1, $2, $3, $4, $5)
-        ON CONFLICT (user_id) DO UPDATE SET
-          kills = GREATEST(global_leaderboard.kills, EXCLUDED.kills),
-          wave_reached = GREATEST(global_leaderboard.wave_reached, EXCLUDED.wave_reached),
-          survived_time = GREATEST(global_leaderboard.survived_time, EXCLUDED.survived_time),
-          updated_at = CURRENT_TIMESTAMP
-      `, [auth.id, auth.username, kills || 0, wave_reached || 1, survived_time || 0]);
-    }
+    await pool.query(`
+      INSERT INTO global_leaderboard (user_id, username, kills, wave_reached, survived_time)
+      VALUES ($1, $2, $3, $4, $5)
+      ON CONFLICT (user_id) DO UPDATE SET
+        username = EXCLUDED.username,
+        kills = GREATEST(global_leaderboard.kills, EXCLUDED.kills),
+        wave_reached = GREATEST(global_leaderboard.wave_reached, EXCLUDED.wave_reached),
+        survived_time = GREATEST(global_leaderboard.survived_time, EXCLUDED.survived_time),
+        updated_at = CURRENT_TIMESTAMP
+    `, [auth.id, auth.username, kills, wave_reached, survived_time]);
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -601,8 +603,9 @@ app.post('/api/saves/cloud-save', async (req, res) => {
   const auth = requireAuth(req, res);
   if (!auth) return;
   if (!requireDB(res)) return;
-  const { slot, saveData } = req.body || {};
-  if (!saveData) return res.status(400).json({ error: 'Faltan datos de guardado' });
+  const validation = validateCloudSave(req.body || {});
+  if (!validation.ok) return res.status(400).json({ error: validation.error });
+  const { slot, serialized } = validation;
 
   try {
     const r = await pool.query(`
@@ -612,7 +615,7 @@ app.post('/api/saves/cloud-save', async (req, res) => {
         save_data = EXCLUDED.save_data,
         updated_at = CURRENT_TIMESTAMP
       RETURNING user_id
-    `, [auth.id, slot || 'slot_1', JSON.stringify(saveData)]);
+    `, [auth.id, slot, serialized]);
     if (r.rowCount === 0) {
       return res.status(404).json({ error: 'La cuenta ya no existe.' });
     }
