@@ -31,9 +31,12 @@ app.use(express.json({ limit: '5mb' })); // las partidas guardadas pueden pesar 
 // ========================================================
 // 1. BASE DE DATOS GLOBAL: NEON POSTGRESQL (Tablas y Rankings)
 // ========================================================
+const APP_DB_SCHEMA = 'dead_horizon_app';
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
-  ssl: process.env.DATABASE_URL ? { rejectUnauthorized: false } : false
+  ssl: process.env.DATABASE_URL ? { rejectUnauthorized: false } : false,
+  // Mantiene las tablas nuevas separadas del esquema público heredado.
+  options: `-c search_path=${APP_DB_SCHEMA},public`
 });
 
 // La API no debe escribir en una tabla users de otro formato.
@@ -46,6 +49,8 @@ async function initDB() {
     return;
   }
   try {
+    // Crear un esquema propio es aditivo: nunca renombra ni altera public.users.
+    await pool.query(`CREATE SCHEMA IF NOT EXISTS ${APP_DB_SCHEMA}`);
     const existingUsers = await pool.query(
       "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'users'"
     );
