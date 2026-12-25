@@ -809,9 +809,13 @@ app.post('/api/identity/claim', async (req, res) => {
     if (value.length > 40) return res.status(400).json({ success: false, error: 'Nombre demasiado largo.' });
     if (value) fields[field] = value;
   }
+  if (!Object.keys(fields).length) {
+    return res.status(400).json({ success: false, error: 'Falta el nombre o apodo.' });
+  }
 
-  const client = await pool.connect();
+  let client;
   try {
+    client = await pool.connect();
     await client.query('BEGIN');
     const account = await client.query(
       'SELECT player_id FROM users WHERE id = $1 FOR UPDATE',
@@ -844,11 +848,11 @@ app.post('/api/identity/claim', async (req, res) => {
     await client.query('COMMIT');
     return res.json({ success: true });
   } catch (err) {
-    await client.query('ROLLBACK').catch(() => {});
+    if (client) await client.query('ROLLBACK').catch(() => {});
     console.error('Error en /api/identity/claim:', err.message);
     return res.status(500).json({ success: false });
   } finally {
-    client.release();
+    if (client) client.release();
   }
 });
 
