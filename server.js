@@ -788,19 +788,39 @@ app.post('/api/shop/buy', async (req, res) => {
   const itemId = String((req.body || {}).itemId || '');
   const price = SHOP_PRICES[itemId];
   if (price === undefined) return res.status(400).json({ error: 'Ese artículo no está en la tienda.' });
+  let client;
   try {
-    const owned = await pool.query('SELECT 1 FROM shop_owned WHERE user_id = $1 AND item_id = $2', [auth.id, itemId]);
-    if (owned.rows.length) return res.status(409).json({ error: 'Ya tienes este artículo.' });
-    // descuento atómico: solo si alcanzan las monedas
-    const r = await pool.query(
-      'UPDATE users SET coins = coins - $2 WHERE id = $1 AND coins >= $2 RETURNING coins',
+    client = await pool.connect();
+    await client.query('BEGIN');
+    // Serializa compras de la misma cuenta para impedir doble cobro por solicitudes simultáneas.
+    const account = await client.query('SELECT coins FROM users WHERE id = $1 FOR UPDATE', [auth.id]);
+    if (!account.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Cuenta no encontrada.' });
+    }
+    const owned = await client.query('SELECT 1 FROM shop_owned WHERE user_id = $1 AND item_id = $2', [auth.id, itemId]);
+    if (owned.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Ya tienes este artículo.' });
+    }
+    if (Number(account.rows[0].coins) < price) {
+      await client.query('ROLLBACK');
+      return res.status(402).json({ error: 'No tienes suficientes monedas.' });
+    }
+    const debit = await client.query(
+      'UPDATE users SET coins = coins - $2 WHERE id = $1 RETURNING coins',
       [auth.id, price]
     );
-    if (!r.rows.length) return res.status(402).json({ error: 'No tienes suficientes monedas.' });
-    await pool.query('INSERT INTO shop_owned (user_id, item_id) VALUES ($1, $2)', [auth.id, itemId]);
-    res.json({ success: true, coins: r.rows[0].coins, itemId });
+    await client.query('INSERT INTO shop_owned (user_id, item_id) VALUES ($1, $2)', [auth.id, itemId]);
+    await client.query('COMMIT');
+    return res.json({ success: true, coins: debit.rows[0].coins, itemId });
   } catch (err) {
-    res.status(500).json({ error: 'No se pudo completar la compra.' });
+    if (client) {
+      try { await client.query('ROLLBACK'); } catch (_) {}
+    }
+    return res.status(500).json({ error: 'No se pudo completar la compra.' });
+  } finally {
+    if (client) client.release();
   }
 });
 
@@ -1038,18 +1058,35 @@ app.post('/api/mail/claim', async (req, res) => {
   if (!auth) return;
   if (!requireDB(res)) return;
   const id = Number((req.body || {}).id);
-  if (!Number.isInteger(id)) return res.status(400).json({ error: 'Correo no válido.' });
+  if (!Number.isSafeInteger(id) || id <= 0) return res.status(400).json({ error: 'Correo no válido.' });
+  let client;
   try {
-    const m = await pool.query(
+    client = await pool.connect();
+    await client.query('BEGIN');
+    // Reclamo y abono forman una sola operación: nunca marcar como cobrado sin entregar el oro.
+    const m = await client.query(
       'UPDATE mails SET claimed = true WHERE id = $1 AND user_id = $2 AND claimed = false RETURNING gold',
       [id, auth.id]
     );
-    if (!m.rows.length) return res.status(409).json({ error: 'Ese correo ya fue reclamado o no existe.' });
-    const added = m.rows[0].gold | 0;
-    const u = await pool.query('UPDATE users SET gold = gold + $1 WHERE id = $2 RETURNING gold', [added, auth.id]);
-    res.json({ success: true, added, gold: u.rows[0].gold });
+    if (!m.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Ese correo ya fue reclamado o no existe.' });
+    }
+    const added = Number(m.rows[0].gold) || 0;
+    const u = await client.query('UPDATE users SET gold = gold + $1 WHERE id = $2 RETURNING gold', [added, auth.id]);
+    if (!u.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Cuenta no encontrada.' });
+    }
+    await client.query('COMMIT');
+    return res.json({ success: true, added, gold: u.rows[0].gold });
   } catch (err) {
-    res.status(500).json({ error: 'No se pudo reclamar el correo.' });
+    if (client) {
+      try { await client.query('ROLLBACK'); } catch (_) {}
+    }
+    return res.status(500).json({ error: 'No se pudo reclamar.' });
+  } finally {
+    if (client) client.release();
   }
 });
 
