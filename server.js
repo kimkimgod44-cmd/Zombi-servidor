@@ -1684,6 +1684,10 @@ wss.on('connection', (ws) => {
         if (!friendship.rows.length) {
           return sendTo(ws, { type: 'spectate_error', error: 'Solo puedes ver partidas de jugadores que sean tus amigos.' });
         }
+        // Revalidar ambos sockets después del await para no adjuntar conexiones cerradas o movidas.
+        if (clients.get(ws) !== me || ws.readyState !== WebSocket.OPEN ||
+            clients.get(targetWs) !== target || target.room !== troom.code ||
+            rooms.get(troom.code) !== troom) return;
       } catch (err) {
         return sendTo(ws, { type: 'spectate_error', error: 'No se pudo verificar la amistad.' });
       }
@@ -1792,6 +1796,54 @@ wss.on('connection', (ws) => {
       return;
     }
 
+    // Invitaciones de dúo: el servidor valida amistad y presencia en la misma sala.
+    if (msg.type === 'duo_invite') {
+      const room = me.room ? rooms.get(me.room) : null;
+      if (!me.authenticated || !room || !dbReady) {
+        sendTo(ws, { type: 'duo_invite_error', error: 'Debes estar conectado a una sala con tu cuenta para invitar.' });
+        return;
+      }
+      const recipient = findUniqueSocketRecipient(
+        Array.from(room.members, (memberWs) => [memberWs, clients.get(memberWs)]),
+        { sender: ws, targetUsername: String(msg.to || ''), openState: WebSocket.OPEN }
+      );
+      if (!recipient) {
+        sendTo(ws, { type: 'duo_invite_error', error: 'Ese amigo no está conectado en esta sala.' });
+        return;
+      }
+      const [targetWs, target] = recipient;
+      if (!target.authenticated || !Number.isSafeInteger(Number(target.accountId))) {
+        sendTo(ws, { type: 'duo_invite_error', error: 'El amigo debe entrar con su cuenta.' });
+        return;
+      }
+      try {
+        const friendship = await pool.query(
+          `SELECT id FROM friend_requests
+           WHERE status = 'aceptada'
+             AND ((from_user_id = $1 AND to_user_id = $2)
+               OR (from_user_id = $2 AND to_user_id = $1))
+           LIMIT 1`,
+          [me.accountId, target.accountId]
+        );
+        if (!friendship.rows.length) {
+          sendTo(ws, { type: 'duo_invite_error', error: 'Solo puedes invitar a amigos que hayan aceptado tu solicitud.' });
+          return;
+        }
+        if (clients.get(ws) !== me || clients.get(targetWs) !== target ||
+            ws.readyState !== WebSocket.OPEN || targetWs.readyState !== WebSocket.OPEN ||
+            me.room !== target.room) return;
+        sendTo(targetWs, {
+          type: 'duo_invite',
+          from: me.username,
+          to: target.username,
+          accepted: !!msg.accepted
+        });
+      } catch (_) {
+        sendTo(ws, { type: 'duo_invite_error', error: 'No se pudo validar la amistad. Inténtalo de nuevo.' });
+      }
+      return;
+    }
+
     // Chat de voz (WebRTC): solo se reenvía la señalización entre jugadores de la MISMA sala
     if (msg.type === 'rtc_signal') {
       const vroom = me.room ? rooms.get(me.room) : null;
@@ -1799,7 +1851,12 @@ wss.on('connection', (ws) => {
       if (JSON.stringify(msg.data || {}).length > 8000) return;
       const recipient = findUniqueSocketRecipient(
         Array.from(vroom.members, (w) => [w, clients.get(w)]),
-        { sender: ws, targetId: String(msg.toId || ''), targetUsername: String(msg.to || ''), openState: WebSocket.OPEN }
+        {
+          sender: ws,
+          targetId: String(msg.toId || ''),
+          targetUsername: String(msg.to || ''),
+          openState: WebSocket.OPEN
+        }
       );
       if (!recipient) return;
       const [targetWs] = recipient;
