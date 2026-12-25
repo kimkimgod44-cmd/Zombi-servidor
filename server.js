@@ -7,6 +7,7 @@ const { Pool } = require('pg');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const nodemailer = require('nodemailer');
+const { validateUsersSchema } = require('./db-schema-guard.cjs');
 require('dotenv').config();
 
 const app = express();
@@ -35,12 +36,28 @@ const pool = new Pool({
   ssl: process.env.DATABASE_URL ? { rejectUnauthorized: false } : false
 });
 
+// La API no debe escribir en una tabla users de otro formato.
+let dbReady = false;
+let dbInitError = 'not_initialized';
+
 async function initDB() {
   if (!process.env.DATABASE_URL) {
     console.warn('AVISO: DATABASE_URL no configurado. Las cuentas no se pueden crear ni verificar.');
     return;
   }
   try {
+    const existingUsers = await pool.query(
+      "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'users'"
+    );
+    if (existingUsers.rows.length) {
+      const compatibility = validateUsersSchema(existingUsers.rows);
+      if (!compatibility.compatible) {
+        const error = new Error('La tabla users existente no es compatible con el esquema de cuentas de Dead Horizon.');
+        error.code = 'INCOMPATIBLE_USERS_SCHEMA';
+        error.missingColumns = compatibility.missing;
+        throw error;
+      }
+    }
     await pool.query(`
       CREATE TABLE IF NOT EXISTS users (
         id SERIAL PRIMARY KEY,
@@ -158,9 +175,13 @@ async function initDB() {
       );
       CREATE INDEX IF NOT EXISTS mails_user_idx ON mails (user_id);
     `);
+    dbReady = true;
+    dbInitError = null;
     console.log('Tablas sincronizadas en Neon PostgreSQL (incluye verificación de cuentas).');
   } catch (err) {
-    console.error('Error inicializando tablas en Neon:', err.message);
+    dbReady = false;
+    dbInitError = err.code === 'INCOMPATIBLE_USERS_SCHEMA' ? 'schema_incompatible' : 'initialization_failed';
+    console.error('Error inicializando tablas en Neon:', err.message, err.missingColumns || '');
   }
 }
 initDB();
@@ -222,6 +243,10 @@ function escapeHtml(text) {
 function requireDB(res) {
   if (!process.env.DATABASE_URL) {
     res.status(503).json({ error: 'El servidor no tiene base de datos configurada. Intenta más tarde.' });
+    return false;
+  }
+  if (!dbReady) {
+    res.status(503).json({ error: 'La base de datos aún no está lista o requiere una migración compatible.' });
     return false;
   }
   return true;
@@ -1061,7 +1086,14 @@ app.put('/api/data/:key', async (req, res) => {
 });
 
 app.get('/api/health', (req, res) => {
-  res.json({ status: 'online', game: 'Dead Horizon Multiplayer Server', time: new Date() });
+  const ready = dbReady && !!process.env.DATABASE_URL;
+  res.status(ready ? 200 : 503).json({
+    status: ready ? 'online' : 'degraded',
+    database: ready ? 'ready' : 'unavailable',
+    reason: ready ? null : (dbInitError || 'db_not_configured'),
+    game: 'Dead Horizon Multiplayer Server',
+    time: new Date()
+  });
 });
 
 // ========================================================
