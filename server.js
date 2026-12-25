@@ -564,6 +564,41 @@ function requireAuth(req, res) {
   catch (e) { res.status(401).json({ error: 'Tu sesión caducó. Vuelve a iniciar sesión.' }); return null; }
 }
 
+// Comprueba que el JWT siga vigente y que la cuenta exista y continúe verificada.
+// Devuelve la identidad canónica para evitar confiar en datos antiguos del navegador.
+app.get('/api/auth/me', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  const userId = Number(auth.id);
+  if (!Number.isSafeInteger(userId) || userId <= 0) {
+    return res.status(401).json({ success: false, error: 'Sesión no válida. Inicia sesión de nuevo.' });
+  }
+  try {
+    const result = await pool.query(
+      'SELECT id, email, username, handle, player_id, verified FROM users WHERE id = $1 LIMIT 1',
+      [userId]
+    );
+    const user = result.rows[0];
+    if (!user || !user.verified) {
+      return res.status(401).json({ success: false, error: 'La cuenta ya no está disponible o no está verificada.' });
+    }
+    return res.json({
+      success: true,
+      user: {
+        id: user.id,
+        email: user.email,
+        username: user.username,
+        handle: user.handle || auth.handle || null,
+        playerId: user.player_id || null
+      }
+    });
+  } catch (err) {
+    console.error('Error comprobando sesión:', err.message);
+    return res.status(500).json({ success: false, error: 'No se pudo comprobar la sesión.' });
+  }
+});
+
 // Ranking global (Leaderboard)
 app.get('/api/leaderboard', async (req, res) => {
   if (!requireDB(res)) return;
