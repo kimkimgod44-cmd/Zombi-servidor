@@ -39,6 +39,35 @@ test('a newer streak event can reset the current victory streak', () => {
   assert.equal(merged.streakEventId, 'run-b:death');
 });
 
+test('accepts modern Unix-millisecond timestamps for completed runs', () => {
+  const timestamp = 1_800_000_000_000;
+  const normalized = normalizeMatchLedger(ledger({
+    A: { runId: 'A', completed: true, victory: true, endedAt: timestamp }
+  }));
+  assert.equal(normalized.runs.A.endedAt, timestamp);
+});
+
+test('accepts modern Unix-millisecond timestamps for streak events', () => {
+  const timestamp = 1_800_000_000_000;
+  const normalized = normalizeMatchLedger({
+    ...ledger({}, { victoryStreak: 2 }),
+    streakUpdatedAt: timestamp,
+    streakEventId: 'run-A:victory'
+  });
+  assert.equal(normalized.streakUpdatedAt, timestamp);
+});
+
+test('rejects unsafe or out-of-range timestamps', () => {
+  assert.throws(() => normalizeMatchLedger({
+    ...ledger(),
+    streakUpdatedAt: Number.MAX_SAFE_INTEGER + 1,
+    streakEventId: 'event'
+  }));
+  assert.throws(() => normalizeMatchLedger(ledger({
+    A: { runId: 'A', endedAt: 8_640_000_000_000_001 }
+  })));
+});
+
 test('legacy totals are retained as a non-additive baseline', () => {
   const merged = mergeMatchLedgers(ledger({}, { kills: 20 }), ledger({}, { kills: 18 }));
   assert.equal(merged.legacy.kills, 20);
