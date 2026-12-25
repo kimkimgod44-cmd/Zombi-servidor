@@ -27,7 +27,7 @@ function normalizeLegacy(input) {
 }
 
 function normalizeRun(id, input) {
-  if (!/^[A-Za-z0-9_-]{1,128}$/.test(id) || !input || typeof input !== 'object' || Array.isArray(input) || input.runId !== id) {
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(id) || ['__proto__', 'constructor', 'prototype'].includes(id) || !input || typeof input !== 'object' || Array.isArray(input) || input.runId !== id) {
     throw new TypeError('El identificador de partida no es válido.');
   }
   if (input.deathIds !== undefined && !Array.isArray(input.deathIds)) {
