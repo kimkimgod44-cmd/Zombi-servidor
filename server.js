@@ -13,6 +13,7 @@ const { resolveSocketIdentity } = require('./server-ws-auth.cjs');
 const { findUniqueSocketRecipient } = require('./server-ws-routing.cjs');
 const { checkRoomAdmission } = require('./server-ws-room.cjs');
 const { rebindDisconnectedSession, electRoomHost, buildRoomSnapshot } = require('./server-ws-session.cjs');
+const { removeFriendRelation } = require('./server-friend-relations.cjs');
 require('dotenv').config();
 
 const app = express();
@@ -955,12 +956,16 @@ app.post('/api/friends/request', async (req, res) => {
     client = await pool.connect();
     await client.query('BEGIN');
     const recipient = await client.query(
-      'SELECT id, username FROM users WHERE lower(username) = lower($1) LIMIT 1',
+      'SELECT id, username FROM users WHERE lower(username) = lower($1) ORDER BY id LIMIT 2',
       [to]
     );
     if (!recipient.rows.length) {
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'No existe ese jugador.' });
+    }
+    if (recipient.rows.length !== 1) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Ese apodo no identifica una cuenta única.' });
     }
     const target = recipient.rows[0];
     if (Number(target.id) === Number(auth.id)) {
@@ -973,10 +978,10 @@ app.post('/api/friends/request', async (req, res) => {
     await client.query('SELECT pg_advisory_xact_lock($1, $2)', [firstId, secondId]);
     const existing = await client.query(
       `SELECT status, from_name, to_name FROM friend_requests
-       WHERE (lower(from_name) = lower($1) AND lower(to_name) = lower($2))
-          OR (lower(from_name) = lower($2) AND lower(to_name) = lower($1))
+       WHERE (from_user_id = $1 AND to_user_id = $2)
+          OR (from_user_id = $2 AND to_user_id = $1)
        ORDER BY created_at DESC LIMIT 1`,
-      [auth.username, target.username]
+      [auth.id, target.id]
     );
     if (existing.rows.length) {
       const row = existing.rows[0];
@@ -992,8 +997,8 @@ app.post('/api/friends/request', async (req, res) => {
       }
     }
     await client.query(
-      'INSERT INTO friend_requests (from_name, to_name, status) VALUES ($1, $2, \'enviada\')',
-      [auth.username, target.username]
+      'INSERT INTO friend_requests (from_user_id, to_user_id, from_name, to_name, status) VALUES ($1, $2, $3, $4, \'enviada\')',
+      [auth.id, target.id, auth.username, target.username]
     );
     await client.query('COMMIT');
     return res.json({ success: true, status: 'enviada' });
@@ -1146,29 +1151,46 @@ app.get('/api/friends', async (req, res) => {
   try {
     const r = await pool.query(
       `SELECT from_name, to_name, status FROM friend_requests
-       WHERE lower(from_name) = lower($1) OR lower(to_name) = lower($1)
-       ORDER BY created_at DESC LIMIT 200`, [auth.username]);
+       WHERE from_user_id = $1 OR to_user_id = $1
+       ORDER BY created_at DESC LIMIT 200`, [auth.id]);
     res.json({ friends: r.rows });
   } catch (err) {
     res.status(500).json({ error: 'No se pudieron cargar los amigos.' });
   }
 });
 
+// Eliminar una amistad o solicitud: siempre se resuelve por IDs de cuenta, nunca por nombre ambiguo.
 app.post('/api/friends/remove', async (req, res) => {
   const auth = requireAuth(req, res);
   if (!auth) return;
   if (!requireDB(res)) return;
   const name = String((req.body || {}).name || '').trim();
-  if (!name) return res.status(400).json({ error: 'Falta el nombre.' });
+  if (!name || name.length > 40) return res.status(400).json({ error: 'Jugador no válido.' });
+  let client;
   try {
-    await pool.query(
-      `DELETE FROM friend_requests
-       WHERE (lower(from_name) = lower($1) AND lower(to_name) = lower($2))
-          OR (lower(from_name) = lower($2) AND lower(to_name) = lower($1))`,
-      [auth.username, name]);
-    res.json({ success: true });
+    client = await pool.connect();
+    await client.query('BEGIN');
+    const target = await client.query(
+      'SELECT id FROM users WHERE lower(username) = lower($1) ORDER BY id LIMIT 2',
+      [name]
+    );
+    if (target.rows.length !== 1) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'No se encontró una cuenta única para ese jugador.' });
+    }
+    const targetId = Number(target.rows[0].id);
+    if (!Number.isSafeInteger(targetId) || targetId <= 0 || targetId === Number(auth.id)) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'No puedes eliminar esa relación.' });
+    }
+    const removed = await removeFriendRelation(client, auth.id, targetId);
+    await client.query('COMMIT');
+    res.json({ success: true, removed: removed.rowCount || 0 });
   } catch (err) {
-    res.status(500).json({ error: 'No se pudo eliminar.' });
+    if (client) { try { await client.query('ROLLBACK'); } catch (_) {} }
+    res.status(500).json({ error: 'No se pudo eliminar la amistad.' });
+  } finally {
+    if (client) client.release();
   }
 });
 
@@ -1179,10 +1201,17 @@ app.post('/api/friends/respond', async (req, res) => {
   const from = String((req.body || {}).from || '');
   const accept = !!(req.body || {}).accept;
   try {
+    const sender = await pool.query(
+      'SELECT id FROM users WHERE lower(username) = lower($1) ORDER BY id LIMIT 2',
+      [from]
+    );
+    if (sender.rows.length !== 1) {
+      return res.status(404).json({ error: 'No hay una cuenta única para esa solicitud.' });
+    }
     const r = await pool.query(
       `UPDATE friend_requests SET status = $3
-       WHERE lower(from_name) = lower($1) AND lower(to_name) = lower($2) AND status = 'enviada' RETURNING id`,
-      [from, auth.username, accept ? 'aceptada' : 'rechazada']);
+       WHERE from_user_id = $1 AND to_user_id = $2 AND status = 'enviada' RETURNING id`,
+      [sender.rows[0].id, auth.id, accept ? 'aceptada' : 'rechazada']);
     if (!r.rows.length) return res.status(404).json({ error: 'No hay solicitud pendiente de ese jugador.' });
     res.json({ success: true, status: accept ? 'aceptada' : 'rechazada' });
   } catch (err) {
