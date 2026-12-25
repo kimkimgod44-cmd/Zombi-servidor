@@ -869,19 +869,59 @@ app.post('/api/friends/request', async (req, res) => {
   if (!requireDB(res)) return;
   const to = String((req.body || {}).to || '').trim();
   if (!to) return res.status(400).json({ error: 'Falta el destinatario.' });
-  if (to.toLowerCase() === String(auth.username || '').toLowerCase()) {
-    return res.status(400).json({ error: 'No puedes agregarte a ti mismo.' });
-  }
+  if (to.length > 40) return res.status(400).json({ error: 'Destinatario no válido.' });
+  let client;
   try {
-    const dup = await pool.query(
-      "SELECT status FROM friend_requests WHERE lower(from_name) = lower($1) AND lower(to_name) = lower($2) AND status = 'enviada' LIMIT 1",
-      [auth.username, to]
+    client = await pool.connect();
+    await client.query('BEGIN');
+    const recipient = await client.query(
+      'SELECT id, username FROM users WHERE lower(username) = lower($1) LIMIT 1',
+      [to]
     );
-    if (dup.rows.length) return res.json({ success: true, status: 'enviada' });
-    await pool.query('INSERT INTO friend_requests (from_name, to_name) VALUES ($1, $2)', [auth.username, to]);
-    res.json({ success: true, status: 'enviada' });
+    if (!recipient.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'No existe ese jugador.' });
+    }
+    const target = recipient.rows[0];
+    if (Number(target.id) === Number(auth.id)) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'No puedes agregarte a ti mismo.' });
+    }
+    // Serializa solicitudes entre el mismo par de cuentas para evitar duplicados simultáneos.
+    const firstId = Math.min(Number(auth.id), Number(target.id));
+    const secondId = Math.max(Number(auth.id), Number(target.id));
+    await client.query('SELECT pg_advisory_xact_lock($1, $2)', [firstId, secondId]);
+    const existing = await client.query(
+      `SELECT status, from_name, to_name FROM friend_requests
+       WHERE (lower(from_name) = lower($1) AND lower(to_name) = lower($2))
+          OR (lower(from_name) = lower($2) AND lower(to_name) = lower($1))
+       ORDER BY created_at DESC LIMIT 1`,
+      [auth.username, target.username]
+    );
+    if (existing.rows.length) {
+      const row = existing.rows[0];
+      if (row.status === 'aceptada') {
+        await client.query('COMMIT');
+        return res.json({ success: true, status: 'aceptada' });
+      }
+      if (row.status === 'enviada') {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ error: row.from_name.toLowerCase() === String(auth.username).toLowerCase()
+          ? 'Ya enviaste una solicitud a ese jugador.'
+          : 'Ese jugador ya te envió una solicitud.' });
+      }
+    }
+    await client.query(
+      'INSERT INTO friend_requests (from_name, to_name, status) VALUES ($1, $2, \'enviada\')',
+      [auth.username, target.username]
+    );
+    await client.query('COMMIT');
+    return res.json({ success: true, status: 'enviada' });
   } catch (err) {
-    res.status(500).json({ error: 'No se pudo enviar la solicitud.' });
+    if (client) { try { await client.query('ROLLBACK'); } catch (_) {} }
+    return res.status(500).json({ error: 'No se pudo enviar la solicitud.' });
+  } finally {
+    if (client) client.release();
   }
 });
 
