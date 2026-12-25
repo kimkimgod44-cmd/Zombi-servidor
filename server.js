@@ -1,4 +1,5 @@
 const express = require('express');
+const { validateLeaderboardSubmission, validateCloudSave } = require('./server-input-guards.cjs');
 const cors = require('cors');
 const http = require('http');
 const crypto = require('crypto');
@@ -7,16 +8,23 @@ const { Pool } = require('pg');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const nodemailer = require('nodemailer');
+const { validateUsersSchema } = require('./db-schema-guard.cjs');
+const { createDatabaseConfig } = require('./server-db-config.cjs');
+const { resolveSocketIdentity } = require('./server-ws-auth.cjs');
+const { findUniqueSocketRecipient } = require('./server-ws-routing.cjs');
+const { checkRoomAdmission } = require('./server-ws-room.cjs');
+const { rebindDisconnectedSession, electRoomHost, buildRoomSnapshot } = require('./server-ws-session.cjs');
+const { acceptHostZombieSnapshot } = require('./server-ws-zombies.cjs');
+const { removeFriendRelation } = require('./server-friend-relations.cjs');
 require('dotenv').config();
 
 const app = express();
 const server = http.createServer(app);
 const port = process.env.PORT || 10000;
 
-if (!process.env.JWT_SECRET) {
-  console.warn('AVISO: JWT_SECRET no configurado. Define una clave propia en Render.');
-}
-const JWT_SECRET = process.env.JWT_SECRET || 'dead_horizon_jwt_default_secret_key_2026';
+const { requireJwtSecret } = require('./jwt-secret-guard.cjs');
+// Fallar al arrancar si falta la clave: nunca firmar sesiones con un secreto público.
+const JWT_SECRET = requireJwtSecret(process.env.JWT_SECRET);
 
 // URL pública de este servidor (Render) y URL del juego (para volver tras verificar)
 const APP_URL = (process.env.APP_URL || `http://localhost:${port}`).replace(/\/$/, '');
@@ -30,10 +38,12 @@ app.use(express.json({ limit: '5mb' })); // las partidas guardadas pueden pesar 
 // ========================================================
 // 1. BASE DE DATOS GLOBAL: NEON POSTGRESQL (Tablas y Rankings)
 // ========================================================
-const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  ssl: process.env.DATABASE_URL ? { rejectUnauthorized: false } : false
-});
+const APP_DB_SCHEMA = process.env.DB_SCHEMA || 'dead_horizon_app';
+const pool = new Pool(createDatabaseConfig(process.env.DATABASE_URL, APP_DB_SCHEMA, !process.env.DB_SCHEMA));
+
+// La API no debe escribir en una tabla users de otro formato.
+let dbReady = false;
+let dbInitError = 'not_initialized';
 
 async function initDB() {
   if (!process.env.DATABASE_URL) {
@@ -41,6 +51,20 @@ async function initDB() {
     return;
   }
   try {
+    // Crear un esquema propio es aditivo: nunca renombra ni altera public.users.
+    await pool.query(`CREATE SCHEMA IF NOT EXISTS ${APP_DB_SCHEMA}`);
+    const existingUsers = await pool.query(
+      "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'users'"
+    );
+    if (existingUsers.rows.length) {
+      const compatibility = validateUsersSchema(existingUsers.rows);
+      if (!compatibility.compatible) {
+        const error = new Error('La tabla users existente no es compatible con el esquema de cuentas de Dead Horizon.');
+        error.code = 'INCOMPATIBLE_USERS_SCHEMA';
+        error.missingColumns = compatibility.missing;
+        throw error;
+      }
+    }
     await pool.query(`
       CREATE TABLE IF NOT EXISTS users (
         id SERIAL PRIMARY KEY,
@@ -95,11 +119,16 @@ async function initDB() {
 
       CREATE TABLE IF NOT EXISTS direct_messages (
         id SERIAL PRIMARY KEY,
+        from_user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+        to_user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
         from_name VARCHAR(40) NOT NULL,
         to_name VARCHAR(40) NOT NULL,
         text VARCHAR(300) NOT NULL,
         created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
       );
+      ALTER TABLE direct_messages ADD COLUMN IF NOT EXISTS from_user_id INTEGER REFERENCES users(id) ON DELETE CASCADE;
+      ALTER TABLE direct_messages ADD COLUMN IF NOT EXISTS to_user_id INTEGER REFERENCES users(id) ON DELETE CASCADE;
+      CREATE INDEX IF NOT EXISTS dm_users_created_idx ON direct_messages (from_user_id, to_user_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS dm_from_to_idx ON direct_messages (lower(from_name), lower(to_name));
       CREATE TABLE IF NOT EXISTS identity_claims (
         player_id VARCHAR(20) NOT NULL,
@@ -138,6 +167,21 @@ async function initDB() {
         status VARCHAR(12) DEFAULT 'enviada',
         created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
       );
+      ALTER TABLE friend_requests ADD COLUMN IF NOT EXISTS from_user_id INTEGER REFERENCES users(id) ON DELETE CASCADE;
+      ALTER TABLE friend_requests ADD COLUMN IF NOT EXISTS to_user_id INTEGER REFERENCES users(id) ON DELETE CASCADE;
+      -- Backfill only when a legacy username identifies exactly one account.
+      UPDATE friend_requests fr SET from_user_id = u.id
+      FROM users u
+      WHERE fr.from_user_id IS NULL
+        AND lower(fr.from_name) = lower(u.username)
+        AND (SELECT COUNT(*) FROM users x WHERE lower(x.username) = lower(fr.from_name)) = 1;
+      UPDATE friend_requests fr SET to_user_id = u.id
+      FROM users u
+      WHERE fr.to_user_id IS NULL
+        AND lower(fr.to_name) = lower(u.username)
+        AND (SELECT COUNT(*) FROM users x WHERE lower(x.username) = lower(fr.to_name)) = 1;
+      CREATE INDEX IF NOT EXISTS friend_requests_from_user_idx ON friend_requests (from_user_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS friend_requests_to_user_idx ON friend_requests (to_user_id, created_at DESC);
       ALTER TABLE users ADD COLUMN IF NOT EXISTS coins INTEGER DEFAULT 350;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS banner_id VARCHAR(20) DEFAULT 'default';
       ALTER TABLE users ADD COLUMN IF NOT EXISTS daily_claim DATE;
@@ -158,9 +202,13 @@ async function initDB() {
       );
       CREATE INDEX IF NOT EXISTS mails_user_idx ON mails (user_id);
     `);
+    dbReady = true;
+    dbInitError = null;
     console.log('Tablas sincronizadas en Neon PostgreSQL (incluye verificación de cuentas).');
   } catch (err) {
-    console.error('Error inicializando tablas en Neon:', err.message);
+    dbReady = false;
+    dbInitError = err.code === 'INCOMPATIBLE_USERS_SCHEMA' ? 'schema_incompatible' : 'initialization_failed';
+    console.error('Error inicializando tablas en Neon:', err.message, err.missingColumns || '');
   }
 }
 initDB();
@@ -222,6 +270,10 @@ function escapeHtml(text) {
 function requireDB(res) {
   if (!process.env.DATABASE_URL) {
     res.status(503).json({ error: 'El servidor no tiene base de datos configurada. Intenta más tarde.' });
+    return false;
+  }
+  if (!dbReady) {
+    res.status(503).json({ error: 'La base de datos aún no está lista o requiere una migración compatible.' });
     return false;
   }
   return true;
@@ -322,13 +374,16 @@ async function sendWelcomeEmail(user) {
 // Registro con Gmail: crea la cuenta NO verificada y envía el correo
 app.post('/api/auth/register', async (req, res) => {
   const body = req.body || {};
+  const email = String(body.email || '').trim().toLowerCase();
   const handle = String(body.handle || '').trim();
   const nick = String(body.username || '').trim();
   const password = String(body.password || '');
   const NAME_OK = /^[A-Za-z0-9_.-]{3,16}$/;
-  if (!handle || !nick || !password) {
-    return res.status(400).json({ error: 'Faltan campos: User, Apodo y contraseña.' });
+  const EMAIL_OK = /^[a-z0-9._%+-]{6,64}@(gmail|googlemail)\.com$/;
+  if (!email || !handle || !nick || !password) {
+    return res.status(400).json({ error: 'Faltan campos: Gmail, User, Apodo y contraseña.' });
   }
+  if (!EMAIL_OK.test(email)) return res.status(400).json({ error: 'Escribe un Gmail válido.' });
   if (!NAME_OK.test(handle)) {
     return res.status(400).json({ error: 'El User debe tener de 3 a 16 caracteres (letras, números, _ . -).' });
   }
@@ -339,15 +394,17 @@ app.post('/api/auth/register', async (req, res) => {
     return res.status(400).json({ error: 'La contraseña debe tener al menos 8 caracteres.' });
   }
   if (!requireDB(res)) return;
+  if (!MAIL_CONFIGURED) return res.status(503).json({ error: 'El servicio de correo no está configurado. No se puede verificar la cuenta ahora.' });
 
   try {
     const taken = await pool.query(
-      'SELECT handle, username FROM users WHERE lower(handle) = lower($1) OR lower(username) = lower($2) LIMIT 1',
-      [handle, nick]
+      'SELECT email, handle, username FROM users WHERE lower(email) = $1 OR lower(handle) = $2 OR lower(username) = $3 LIMIT 1',
+      [email, handle.toLowerCase(), nick.toLowerCase()]
     );
     if (taken.rows.length) {
       const t = taken.rows[0];
-      const what = t.handle && t.handle.toLowerCase() === handle.toLowerCase() ? 'Ese User ya está en uso.' : 'Ese Apodo ya está en uso.';
+      const what = t.email && t.email.toLowerCase() === email ? 'Ese Gmail ya está registrado.' :
+        t.handle && t.handle.toLowerCase() === handle.toLowerCase() ? 'Ese User ya está en uso.' : 'Ese Apodo ya está en uso.';
       return res.status(409).json({ error: what + ' Elige otro.' });
     }
 
@@ -359,8 +416,8 @@ app.post('/api/auth/register', async (req, res) => {
       try {
         const q = await pool.query(
           `INSERT INTO users (email, password_hash, username, verified, player_id, handle)
-           VALUES (NULL, $1, $2, true, $3, $4) RETURNING id, username, player_id, handle`,
-          [hash, nick, pid, handle]
+           VALUES ($1, $2, $3, false, $4, $5) RETURNING id, email, username, player_id, handle`,
+          [email, hash, nick, pid, handle]
         );
         user = q.rows[0];
       } catch (err) {
@@ -374,19 +431,19 @@ app.post('/api/auth/register', async (req, res) => {
     if (!user) return res.status(500).json({ error: 'No se pudo asignar un ID de jugador. Intenta de nuevo.' });
 
     try {
-      await pool.query(
-        `INSERT INTO mails (user_id, subject, gold) VALUES ($1, $2, $3)`,
-        [user.id, '🎁 Bienvenida a Dead Horizon', 50]
-      );
-    } catch (err) { /* el correo de bienvenida no es crítico */ }
+      await sendVerificationEmail(user);
+    } catch (mailError) {
+      console.error('No se pudo enviar la verificación:', mailError.message);
+      return res.status(503).json({ error: 'La cuenta se creó, pero no se pudo enviar el correo. Intenta iniciar sesión más tarde para reenviar la verificación.' });
+    }
 
-    const token = jwt.sign({ id: user.id, username: user.username, handle: user.handle }, JWT_SECRET, { expiresIn: '30d' });
     res.status(201).json({
       success: true,
-      token,
-      user: { id: user.id, username: user.username, handle: user.handle, playerId: user.player_id }
+      requiresVerification: true,
+      message: 'Cuenta creada. Revisa tu Gmail y verifica tu cuenta antes de iniciar sesión.'
     });
   } catch (err) {
+    console.error('Error registrando cuenta:', err.message);
     res.status(500).json({ error: 'Error al crear la cuenta.' });
   }
 });
@@ -434,6 +491,19 @@ app.post('/api/auth/login', async (req, res) => {
     }
     const match = await bcrypt.compare(password, user.password_hash);
     if (!match) return res.status(401).json({ error: 'User o contraseña incorrectos.' });
+
+    if (!user.verified) {
+      if (!user.email) return res.status(403).json({ error: 'La cuenta no tiene un correo de verificación asociado. Contacta con soporte.' });
+      const sentAt = user.verification_sent_at ? new Date(user.verification_sent_at).getTime() : 0;
+      if (Date.now() - sentAt >= RESEND_COOLDOWN_MS) {
+        try { await sendVerificationEmail(user); }
+        catch (mailError) {
+          console.error('No se pudo reenviar la verificación:', mailError.message);
+          return res.status(503).json({ error: 'No se pudo enviar el correo de verificación. Intenta más tarde.' });
+        }
+      }
+      return res.status(403).json({ error: 'Tu cuenta aún no está verificada. Revisa tu Gmail; si el correo no llega, intenta iniciar sesión de nuevo en un minuto.' });
+    }
 
     const token = jwt.sign({ id: user.id, email: user.email, username: user.username, handle: user.handle }, JWT_SECRET, { expiresIn: '30d' });
     res.json({ success: true, token, user: { id: user.id, email: user.email, username: user.username, handle: user.handle, playerId: user.player_id || null } });
@@ -511,16 +581,50 @@ function requireAuth(req, res) {
   catch (e) { res.status(401).json({ error: 'Tu sesión caducó. Vuelve a iniciar sesión.' }); return null; }
 }
 
+// Comprueba que el JWT siga vigente y que la cuenta exista y continúe verificada.
+// Devuelve la identidad canónica para evitar confiar en datos antiguos del navegador.
+app.get('/api/auth/me', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  const userId = Number(auth.id);
+  if (!Number.isSafeInteger(userId) || userId <= 0) {
+    return res.status(401).json({ success: false, error: 'Sesión no válida. Inicia sesión de nuevo.' });
+  }
+  try {
+    const result = await pool.query(
+      'SELECT id, email, username, handle, player_id, verified FROM users WHERE id = $1 LIMIT 1',
+      [userId]
+    );
+    const user = result.rows[0];
+    if (!user || !user.verified) {
+      return res.status(401).json({ success: false, error: 'La cuenta ya no está disponible o no está verificada.' });
+    }
+    return res.json({
+      success: true,
+      user: {
+        id: user.id,
+        email: user.email,
+        username: user.username,
+        handle: user.handle || auth.handle || null,
+        playerId: user.player_id || null
+      }
+    });
+  } catch (err) {
+    console.error('Error comprobando sesión:', err.message);
+    return res.status(500).json({ success: false, error: 'No se pudo comprobar la sesión.' });
+  }
+});
+
 // Ranking global (Leaderboard)
 app.get('/api/leaderboard', async (req, res) => {
+  if (!requireDB(res)) return;
   try {
-    if (process.env.DATABASE_URL) {
-      const q = await pool.query('SELECT username, kills, wave_reached, survived_time FROM global_leaderboard ORDER BY kills DESC LIMIT 25');
-      return res.json({ leaderboard: q.rows });
-    }
-    res.json({ leaderboard: [] });
+    const q = await pool.query('SELECT username, kills, wave_reached, survived_time FROM global_leaderboard ORDER BY kills DESC, wave_reached DESC, survived_time DESC LIMIT 25');
+    return res.json({ leaderboard: q.rows });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('Error en /api/leaderboard:', err.message);
+    res.status(500).json({ error: 'No se pudo cargar el ranking.' });
   }
 });
 
@@ -528,20 +632,26 @@ app.get('/api/leaderboard', async (req, res) => {
 app.post('/api/leaderboard/submit', async (req, res) => {
   const auth = requireAuth(req, res);
   if (!auth) return;
-  const { kills, wave_reached, survived_time } = req.body || {};
+  if (!requireDB(res)) return;
+  const validation = validateLeaderboardSubmission(req.body);
+  if (!validation.ok) return res.status(400).json({ error: validation.error });
+  const { kills, wave_reached, survived_time } = validation.values;
 
   try {
-    if (process.env.DATABASE_URL) {
-      await pool.query(`
-        INSERT INTO global_leaderboard (user_id, username, kills, wave_reached, survived_time)
-        VALUES ($1, $2, $3, $4, $5)
-        ON CONFLICT (user_id) DO UPDATE SET
-          kills = GREATEST(global_leaderboard.kills, EXCLUDED.kills),
-          wave_reached = GREATEST(global_leaderboard.wave_reached, EXCLUDED.wave_reached),
-          survived_time = GREATEST(global_leaderboard.survived_time, EXCLUDED.survived_time),
-          updated_at = CURRENT_TIMESTAMP
-      `, [auth.id, auth.username, kills || 0, wave_reached || 1, survived_time || 0]);
-    }
+    await pool.query(`
+      INSERT INTO global_leaderboard (user_id, username, kills, wave_reached, survived_time)
+      VALUES ($1, $2, $3, $4, $5)
+      ON CONFLICT (user_id) DO UPDATE SET
+        username = EXCLUDED.username,
+        kills = EXCLUDED.kills,
+        wave_reached = EXCLUDED.wave_reached,
+        survived_time = EXCLUDED.survived_time,
+        updated_at = CURRENT_TIMESTAMP
+      WHERE
+        (EXCLUDED.kills, EXCLUDED.wave_reached, EXCLUDED.survived_time)
+        >
+        (global_leaderboard.kills, global_leaderboard.wave_reached, global_leaderboard.survived_time)
+    `, [auth.id, auth.username, kills, wave_reached, survived_time]);
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -553,8 +663,20 @@ app.post('/api/saves/cloud-save', async (req, res) => {
   const auth = requireAuth(req, res);
   if (!auth) return;
   if (!requireDB(res)) return;
-  const { slot, saveData } = req.body || {};
-  if (!saveData) return res.status(400).json({ error: 'Faltan datos de guardado' });
+  const validation = validateCloudSave(req.body || {});
+  if (!validation.ok) return res.status(400).json({ error: validation.error });
+  const { slot, serialized } = validation;
+  let incomingUpdatedAt;
+  try {
+    const parsedSave = JSON.parse(serialized);
+    const parsedTime = Date.parse(parsedSave.updatedAt);
+    if (!Number.isFinite(parsedTime)) {
+      return res.status(400).json({ error: 'La partida no contiene una fecha de actualización válida.' });
+    }
+    incomingUpdatedAt = new Date(parsedTime).toISOString();
+  } catch (_) {
+    return res.status(400).json({ error: 'Los datos de la partida no son válidos.' });
+  }
 
   try {
     const r = await pool.query(`
@@ -563,10 +685,16 @@ app.post('/api/saves/cloud-save', async (req, res) => {
       ON CONFLICT (user_id, save_slot) DO UPDATE SET
         save_data = EXCLUDED.save_data,
         updated_at = CURRENT_TIMESTAMP
+      WHERE COALESCE(
+        NULLIF(cloud_saves.save_data->>'updatedAt', '')::timestamptz,
+        cloud_saves.updated_at
+      ) <= $4::timestamptz
       RETURNING user_id
-    `, [auth.id, slot || 'slot_1', JSON.stringify(saveData)]);
+    `, [auth.id, slot, serialized, incomingUpdatedAt]);
     if (r.rowCount === 0) {
-      return res.status(404).json({ error: 'La cuenta ya no existe.' });
+      const exists = await pool.query('SELECT 1 FROM users WHERE id = $1', [auth.id]);
+      if (!exists.rows.length) return res.status(404).json({ error: 'La cuenta ya no existe.' });
+      return res.status(409).json({ error: 'Existe una partida más reciente en la nube. Se conservaron esos datos.' });
     }
     res.json({ success: true, message: 'Partida sincronizada en Neon Cloud.' });
   } catch (err) {
@@ -738,19 +866,39 @@ app.post('/api/shop/buy', async (req, res) => {
   const itemId = String((req.body || {}).itemId || '');
   const price = SHOP_PRICES[itemId];
   if (price === undefined) return res.status(400).json({ error: 'Ese artículo no está en la tienda.' });
+  let client;
   try {
-    const owned = await pool.query('SELECT 1 FROM shop_owned WHERE user_id = $1 AND item_id = $2', [auth.id, itemId]);
-    if (owned.rows.length) return res.status(409).json({ error: 'Ya tienes este artículo.' });
-    // descuento atómico: solo si alcanzan las monedas
-    const r = await pool.query(
-      'UPDATE users SET coins = coins - $2 WHERE id = $1 AND coins >= $2 RETURNING coins',
+    client = await pool.connect();
+    await client.query('BEGIN');
+    // Serializa compras de la misma cuenta para impedir doble cobro por solicitudes simultáneas.
+    const account = await client.query('SELECT coins FROM users WHERE id = $1 FOR UPDATE', [auth.id]);
+    if (!account.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Cuenta no encontrada.' });
+    }
+    const owned = await client.query('SELECT 1 FROM shop_owned WHERE user_id = $1 AND item_id = $2', [auth.id, itemId]);
+    if (owned.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Ya tienes este artículo.' });
+    }
+    if (Number(account.rows[0].coins) < price) {
+      await client.query('ROLLBACK');
+      return res.status(402).json({ error: 'No tienes suficientes monedas.' });
+    }
+    const debit = await client.query(
+      'UPDATE users SET coins = coins - $2 WHERE id = $1 RETURNING coins',
       [auth.id, price]
     );
-    if (!r.rows.length) return res.status(402).json({ error: 'No tienes suficientes monedas.' });
-    await pool.query('INSERT INTO shop_owned (user_id, item_id) VALUES ($1, $2)', [auth.id, itemId]);
-    res.json({ success: true, coins: r.rows[0].coins, itemId });
+    await client.query('INSERT INTO shop_owned (user_id, item_id) VALUES ($1, $2)', [auth.id, itemId]);
+    await client.query('COMMIT');
+    return res.json({ success: true, coins: debit.rows[0].coins, itemId });
   } catch (err) {
-    res.status(500).json({ error: 'No se pudo completar la compra.' });
+    if (client) {
+      try { await client.query('ROLLBACK'); } catch (_) {}
+    }
+    return res.status(500).json({ error: 'No se pudo completar la compra.' });
+  } finally {
+    if (client) client.release();
   }
 });
 
@@ -799,19 +947,73 @@ app.post('/api/friends/request', async (req, res) => {
   if (!requireDB(res)) return;
   const to = String((req.body || {}).to || '').trim();
   if (!to) return res.status(400).json({ error: 'Falta el destinatario.' });
-  if (to.toLowerCase() === String(auth.username || '').toLowerCase()) {
-    return res.status(400).json({ error: 'No puedes agregarte a ti mismo.' });
-  }
+  if (to.length > 40) return res.status(400).json({ error: 'Destinatario no válido.' });
+  let client;
   try {
-    const dup = await pool.query(
-      "SELECT status FROM friend_requests WHERE lower(from_name) = lower($1) AND lower(to_name) = lower($2) AND status = 'enviada' LIMIT 1",
-      [auth.username, to]
+    client = await pool.connect();
+    await client.query('BEGIN');
+    const sender = await client.query('SELECT username FROM users WHERE id = $1 LIMIT 1', [auth.id]);
+    if (!sender.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(401).json({ error: 'La cuenta ya no está disponible.' });
+    }
+    const requesterName = String(sender.rows[0].username || '').trim();
+    if (!requesterName) {
+      await client.query('ROLLBACK');
+      return res.status(401).json({ error: 'La cuenta no tiene un nombre válido.' });
+    }
+    const recipient = await client.query(
+      'SELECT id, username FROM users WHERE lower(username) = lower($1) ORDER BY id LIMIT 2',
+      [to]
     );
-    if (dup.rows.length) return res.json({ success: true, status: 'enviada' });
-    await pool.query('INSERT INTO friend_requests (from_name, to_name) VALUES ($1, $2)', [auth.username, to]);
-    res.json({ success: true, status: 'enviada' });
+    if (!recipient.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'No existe ese jugador.' });
+    }
+    if (recipient.rows.length !== 1) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Ese apodo no identifica una cuenta única.' });
+    }
+    const target = recipient.rows[0];
+    if (Number(target.id) === Number(auth.id)) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'No puedes agregarte a ti mismo.' });
+    }
+    // Serializa solicitudes entre el mismo par de cuentas para evitar duplicados simultáneos.
+    const firstId = Math.min(Number(auth.id), Number(target.id));
+    const secondId = Math.max(Number(auth.id), Number(target.id));
+    await client.query('SELECT pg_advisory_xact_lock($1, $2)', [firstId, secondId]);
+    const existing = await client.query(
+      `SELECT status, from_name, to_name FROM friend_requests
+       WHERE (from_user_id = $1 AND to_user_id = $2)
+          OR (from_user_id = $2 AND to_user_id = $1)
+       ORDER BY created_at DESC LIMIT 1`,
+      [auth.id, target.id]
+    );
+    if (existing.rows.length) {
+      const row = existing.rows[0];
+      if (row.status === 'aceptada') {
+        await client.query('COMMIT');
+        return res.json({ success: true, status: 'aceptada' });
+      }
+      if (row.status === 'enviada') {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ error: row.from_name.toLowerCase() === String(requesterName).toLowerCase()
+          ? 'Ya enviaste una solicitud a ese jugador.'
+          : 'Ese jugador ya te envió una solicitud.' });
+      }
+    }
+    await client.query(
+      'INSERT INTO friend_requests (from_user_id, to_user_id, from_name, to_name, status) VALUES ($1, $2, $3, $4, \'enviada\')',
+      [auth.id, target.id, requesterName, target.username]
+    );
+    await client.query('COMMIT');
+    return res.json({ success: true, status: 'enviada' });
   } catch (err) {
-    res.status(500).json({ error: 'No se pudo enviar la solicitud.' });
+    if (client) { try { await client.query('ROLLBACK'); } catch (_) {} }
+    return res.status(500).json({ error: 'No se pudo enviar la solicitud.' });
+  } finally {
+    if (client) client.release();
   }
 });
 
@@ -845,17 +1047,27 @@ app.post('/api/clans', async (req, res) => {
   const desc = String(b.desc || '').trim().slice(0, 160);
   if (!CLAN_KEYS_OK.test(name)) return res.status(400).json({ error: 'El nombre del clan debe tener de 3 a 40 caracteres.' });
   if (!CLAN_TAG_OK.test(tag)) return res.status(400).json({ error: 'La etiqueta debe tener de 2 a 6 letras o números.' });
+  let client;
   try {
-    const inClan = await pool.query('SELECT 1 FROM clan_members WHERE user_id = $1', [auth.id]);
-    if (inClan.rows.length) return res.status(409).json({ error: 'Ya perteneces a un clan. Sal de él primero.' });
-    const c = await pool.query(
+    client = await pool.connect();
+    await client.query('BEGIN');
+    const inClan = await client.query('SELECT 1 FROM clan_members WHERE user_id = $1', [auth.id]);
+    if (inClan.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Ya perteneces a un clan. Sal de él primero.' });
+    }
+    const c = await client.query(
       'INSERT INTO clans (name, tag, leader_id, description) VALUES ($1, $2, $3, $4) RETURNING id',
       [name, tag, auth.id, desc]
     );
-    await pool.query('INSERT INTO clan_members (user_id, clan_id) VALUES ($1, $2)', [auth.id, c.rows[0].id]);
-    res.status(201).json({ success: true, id: c.rows[0].id });
+    await client.query('INSERT INTO clan_members (user_id, clan_id) VALUES ($1, $2)', [auth.id, c.rows[0].id]);
+    await client.query('COMMIT');
+    return res.status(201).json({ success: true, id: c.rows[0].id });
   } catch (err) {
-    res.status(err.code === '23505' ? 409 : 500).json({ error: err.code === '23505' ? 'Ese nombre o etiqueta ya existe.' : 'No se pudo crear el clan.' });
+    if (client) { try { await client.query('ROLLBACK'); } catch (_) {} }
+    return res.status(err.code === '23505' ? 409 : 500).json({ error: err.code === '23505' ? 'Ese nombre, etiqueta o membresía ya existe.' : 'No se pudo crear el clan.' });
+  } finally {
+    if (client) client.release();
   }
 });
 
@@ -864,21 +1076,35 @@ app.post('/api/clans/join', async (req, res) => {
   if (!auth) return;
   if (!requireDB(res)) return;
   const clanId = Number((req.body || {}).clanId);
-  if (!Number.isInteger(clanId)) return res.status(400).json({ error: 'Clan no válido.' });
+  if (!Number.isSafeInteger(clanId) || clanId <= 0) return res.status(400).json({ error: 'Clan no válido.' });
+  let client;
   try {
-    const inClan = await pool.query('SELECT 1 FROM clan_members WHERE user_id = $1', [auth.id]);
-    if (inClan.rows.length) return res.status(409).json({ error: 'Ya perteneces a un clan.' });
-    const r = await pool.query(
-      `INSERT INTO clan_members (user_id, clan_id)
-       SELECT $1, c.id FROM clans c
-       WHERE c.id = $2 AND (SELECT COUNT(*) FROM clan_members m WHERE m.clan_id = c.id) < c.max_members
-       RETURNING clan_id`,
-      [auth.id, clanId]
-    );
-    if (!r.rows.length) return res.status(409).json({ error: 'El clan no existe o está lleno.' });
-    res.json({ success: true, clanId });
+    client = await pool.connect();
+    await client.query('BEGIN');
+    // Bloquear la fila del clan serializa las entradas y evita superar max_members.
+    const clan = await client.query('SELECT id, max_members FROM clans WHERE id = $1 FOR UPDATE', [clanId]);
+    if (!clan.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'El clan no existe.' });
+    }
+    const inClan = await client.query('SELECT 1 FROM clan_members WHERE user_id = $1', [auth.id]);
+    if (inClan.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Ya perteneces a un clan.' });
+    }
+    const count = await client.query('SELECT COUNT(*)::int AS total FROM clan_members WHERE clan_id = $1', [clanId]);
+    if (count.rows[0].total >= clan.rows[0].max_members) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'El clan está lleno.' });
+    }
+    await client.query('INSERT INTO clan_members (user_id, clan_id) VALUES ($1, $2)', [auth.id, clanId]);
+    await client.query('COMMIT');
+    return res.json({ success: true, clanId });
   } catch (err) {
-    res.status(500).json({ error: 'No se pudo unir al clan.' });
+    if (client) { try { await client.query('ROLLBACK'); } catch (_) {} }
+    return res.status(err.code === '23505' ? 409 : 500).json({ error: err.code === '23505' ? 'Ya perteneces a un clan.' : 'No se pudo unir al clan.' });
+  } finally {
+    if (client) client.release();
   }
 });
 
@@ -886,14 +1112,27 @@ app.post('/api/clans/leave', async (req, res) => {
   const auth = requireAuth(req, res);
   if (!auth) return;
   if (!requireDB(res)) return;
+  let client;
   try {
-    const r = await pool.query('DELETE FROM clan_members WHERE user_id = $1 RETURNING clan_id', [auth.id]);
-    if (!r.rows.length) return res.status(404).json({ error: 'No perteneces a ningún clan.' });
-    // si el clan quedó vacío, se borra
-    await pool.query('DELETE FROM clans c WHERE c.id = $1 AND NOT EXISTS (SELECT 1 FROM clan_members m WHERE m.clan_id = c.id)', [r.rows[0].clan_id]);
-    res.json({ success: true });
+    client = await pool.connect();
+    await client.query('BEGIN');
+    const r = await client.query('DELETE FROM clan_members WHERE user_id = $1 RETURNING clan_id', [auth.id]);
+    if (!r.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'No perteneces a ningún clan.' });
+    }
+    // La limpieza ocurre dentro de la misma transacción que la salida.
+    await client.query(
+      'DELETE FROM clans c WHERE c.id = $1 AND NOT EXISTS (SELECT 1 FROM clan_members m WHERE m.clan_id = c.id)',
+      [r.rows[0].clan_id]
+    );
+    await client.query('COMMIT');
+    return res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: 'No se pudo salir del clan.' });
+    if (client) { try { await client.query('ROLLBACK'); } catch (_) {} }
+    return res.status(500).json({ error: 'No se pudo salir del clan.' });
+  } finally {
+    if (client) client.release();
   }
 });
 
@@ -918,30 +1157,52 @@ app.get('/api/friends', async (req, res) => {
   if (!requireDB(res)) return;
   try {
     const r = await pool.query(
-      `SELECT from_name, to_name, status FROM friend_requests
-       WHERE lower(from_name) = lower($1) OR lower(to_name) = lower($1)
-       ORDER BY created_at DESC LIMIT 200`, [auth.username]);
+      `SELECT COALESCE(sender.username, fr.from_name) AS from_name,
+              COALESCE(recipient.username, fr.to_name) AS to_name,
+              fr.status
+       FROM friend_requests fr
+       LEFT JOIN users sender ON sender.id = fr.from_user_id
+       LEFT JOIN users recipient ON recipient.id = fr.to_user_id
+       WHERE fr.from_user_id = $1 OR fr.to_user_id = $1
+       ORDER BY fr.created_at DESC LIMIT 200`, [auth.id]);
     res.json({ friends: r.rows });
   } catch (err) {
     res.status(500).json({ error: 'No se pudieron cargar los amigos.' });
   }
 });
 
+// Eliminar una amistad o solicitud: siempre se resuelve por IDs de cuenta, nunca por nombre ambiguo.
 app.post('/api/friends/remove', async (req, res) => {
   const auth = requireAuth(req, res);
   if (!auth) return;
   if (!requireDB(res)) return;
   const name = String((req.body || {}).name || '').trim();
-  if (!name) return res.status(400).json({ error: 'Falta el nombre.' });
+  if (!name || name.length > 40) return res.status(400).json({ error: 'Jugador no válido.' });
+  let client;
   try {
-    await pool.query(
-      `DELETE FROM friend_requests
-       WHERE (lower(from_name) = lower($1) AND lower(to_name) = lower($2))
-          OR (lower(from_name) = lower($2) AND lower(to_name) = lower($1))`,
-      [auth.username, name]);
-    res.json({ success: true });
+    client = await pool.connect();
+    await client.query('BEGIN');
+    const target = await client.query(
+      'SELECT id FROM users WHERE lower(username) = lower($1) ORDER BY id LIMIT 2',
+      [name]
+    );
+    if (target.rows.length !== 1) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'No se encontró una cuenta única para ese jugador.' });
+    }
+    const targetId = Number(target.rows[0].id);
+    if (!Number.isSafeInteger(targetId) || targetId <= 0 || targetId === Number(auth.id)) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'No puedes eliminar esa relación.' });
+    }
+    const removed = await removeFriendRelation(client, auth.id, targetId);
+    await client.query('COMMIT');
+    res.json({ success: true, removed: removed.rowCount || 0 });
   } catch (err) {
-    res.status(500).json({ error: 'No se pudo eliminar.' });
+    if (client) { try { await client.query('ROLLBACK'); } catch (_) {} }
+    res.status(500).json({ error: 'No se pudo eliminar la amistad.' });
+  } finally {
+    if (client) client.release();
   }
 });
 
@@ -952,10 +1213,17 @@ app.post('/api/friends/respond', async (req, res) => {
   const from = String((req.body || {}).from || '');
   const accept = !!(req.body || {}).accept;
   try {
+    const sender = await pool.query(
+      'SELECT id FROM users WHERE lower(username) = lower($1) ORDER BY id LIMIT 2',
+      [from]
+    );
+    if (sender.rows.length !== 1) {
+      return res.status(404).json({ error: 'No hay una cuenta única para esa solicitud.' });
+    }
     const r = await pool.query(
       `UPDATE friend_requests SET status = $3
-       WHERE lower(from_name) = lower($1) AND lower(to_name) = lower($2) AND status = 'enviada' RETURNING id`,
-      [from, auth.username, accept ? 'aceptada' : 'rechazada']);
+       WHERE from_user_id = $1 AND to_user_id = $2 AND status = 'enviada' RETURNING id`,
+      [sender.rows[0].id, auth.id, accept ? 'aceptada' : 'rechazada']);
     if (!r.rows.length) return res.status(404).json({ error: 'No hay solicitud pendiente de ese jugador.' });
     res.json({ success: true, status: accept ? 'aceptada' : 'rechazada' });
   } catch (err) {
@@ -988,18 +1256,35 @@ app.post('/api/mail/claim', async (req, res) => {
   if (!auth) return;
   if (!requireDB(res)) return;
   const id = Number((req.body || {}).id);
-  if (!Number.isInteger(id)) return res.status(400).json({ error: 'Correo no válido.' });
+  if (!Number.isSafeInteger(id) || id <= 0) return res.status(400).json({ error: 'Correo no válido.' });
+  let client;
   try {
-    const m = await pool.query(
+    client = await pool.connect();
+    await client.query('BEGIN');
+    // Reclamo y abono forman una sola operación: nunca marcar como cobrado sin entregar el oro.
+    const m = await client.query(
       'UPDATE mails SET claimed = true WHERE id = $1 AND user_id = $2 AND claimed = false RETURNING gold',
       [id, auth.id]
     );
-    if (!m.rows.length) return res.status(409).json({ error: 'Ese correo ya fue reclamado o no existe.' });
-    const added = m.rows[0].gold | 0;
-    const u = await pool.query('UPDATE users SET gold = gold + $1 WHERE id = $2 RETURNING gold', [added, auth.id]);
-    res.json({ success: true, added, gold: u.rows[0].gold });
+    if (!m.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Ese correo ya fue reclamado o no existe.' });
+    }
+    const added = Number(m.rows[0].gold) || 0;
+    const u = await client.query('UPDATE users SET gold = gold + $1 WHERE id = $2 RETURNING gold', [added, auth.id]);
+    if (!u.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Cuenta no encontrada.' });
+    }
+    await client.query('COMMIT');
+    return res.json({ success: true, added, gold: u.rows[0].gold });
   } catch (err) {
-    res.status(500).json({ error: 'No se pudo reclamar el correo.' });
+    if (client) {
+      try { await client.query('ROLLBACK'); } catch (_) {}
+    }
+    return res.status(500).json({ error: 'No se pudo reclamar.' });
+  } finally {
+    if (client) client.release();
   }
 });
 
@@ -1043,7 +1328,14 @@ app.put('/api/data/:key', async (req, res) => {
 });
 
 app.get('/api/health', (req, res) => {
-  res.json({ status: 'online', game: 'Dead Horizon Multiplayer Server', time: new Date() });
+  const ready = dbReady && !!process.env.DATABASE_URL;
+  res.status(ready ? 200 : 503).json({
+    status: ready ? 'online' : 'degraded',
+    database: ready ? 'ready' : 'unavailable',
+    reason: ready ? null : (dbInitError || 'db_not_configured'),
+    game: 'Dead Horizon Multiplayer Server',
+    time: new Date()
+  });
 });
 
 // ========================================================
@@ -1051,11 +1343,12 @@ app.get('/api/health', (req, res) => {
 //    Cada jugador entra a una sala-mundo. Movimiento, disparos y chat
 //    solo llegan a los jugadores de esa sala.
 // ========================================================
-const wss = new WebSocketServer({ server });
+const wss = new WebSocketServer({ server, maxPayload: 64 * 1024 });
 const clients = new Map();   // ws -> { id, username, room }
 const rooms = new Map();     // code -> { code, host, members: Set<ws>, spectators: Set<ws>, watchers: Set<ws>, started, createdAt }
 const MAX_SPECTATORS = 10;
 const MAX_ROOM = 8;
+const RECONNECT_GRACE_MS = 45_000;
 const globalHistory = []; // últimos 50 mensajes del chat global
 
 function roomCode() {
@@ -1083,9 +1376,16 @@ function broadcastRoom(room, data, exclude = null) {
 }
 
 function broadcastRoomUpdate(room) {
-  const names = roomMembers(room).map((p) => p.username);
-  const hostMe = roomMembers(room).find((p) => p.id === room.host);
-  broadcastRoom(room, { type: 'room_update', code: room.code, host: hostMe ? hostMe.username : '', players: names });
+  const members = roomMembers(room);
+  const names = members.map((p) => p.username);
+  const hostMe = members.find((p) => p.id === room.host && !p.disconnectedAt);
+  broadcastRoom(room, {
+    type: 'room_update', code: room.code,
+    host: hostMe ? hostMe.username : '',
+    hostId: hostMe ? hostMe.id : null,
+    players: names,
+    state: buildRoomSnapshot(room, clients)
+  });
 }
 
 function leaveRoom(ws) {
@@ -1095,6 +1395,7 @@ function leaveRoom(ws) {
   me.room = null;
   if (!room) return;
   room.members.delete(ws);
+  room.spectators.delete(ws);
   room.watchers.delete(ws);
   if (room.members.size === 0) {
     for (const w of Array.from(room.spectators)) {
@@ -1105,11 +1406,9 @@ function leaveRoom(ws) {
     room.spectators.clear();
     rooms.delete(room.code);
   } else {
+    room.revision = (Number(room.revision) || 0) + 1;
     updateZombieStream(room);
-    if (room.host === me.id) {
-      const next = clients.get(room.members.values().next().value);
-      room.host = next ? next.id : room.host;
-    }
+    room.host = electRoomHost(room, clients, room.host);
     broadcastRoom(room, { type: 'player_left', id: me.id });
     sendSpectators(room, { type: 'player_left', id: me.id });
     broadcastRoomUpdate(room);
@@ -1117,7 +1416,16 @@ function leaveRoom(ws) {
 }
 
 function roomPlayers(room) {
-  return roomMembers(room).map((p) => ({ id: p.id, username: p.username, x: p.x || 0, y: p.y || 0, z: p.z || 16, yaw: p.yaw || 0, action: 'idle', health: typeof p.health === 'number' ? p.health : 100 }));
+  return roomMembers(room).map((p) => ({
+    id: p.id, username: p.username,
+    x: Number.isFinite(p.x) ? p.x : 0,
+    y: Number.isFinite(p.y) ? p.y : 0,
+    z: Number.isFinite(p.z) ? p.z : 16,
+    yaw: Number.isFinite(p.yaw) ? p.yaw : 0,
+    action: 'idle',
+    health: typeof p.health === 'number' ? p.health : 100,
+    connected: !p.disconnectedAt
+  }));
 }
 
 // ---------- modo espectador ----------
@@ -1151,21 +1459,51 @@ function stopSpectating(ws, reason = 'stop', notify = true) {
 
 function joinRoom(ws, room) {
   const me = clients.get(ws);
+  if (!me || !room || rooms.get(room.code) !== room) return false;
+  // Repetir la entrada a la misma sala no debe borrar la sala si el jugador era el último miembro.
+  if (me.room === room.code && room.members.has(ws)) {
+    const players = roomPlayers(room);
+    const hostMe = roomMembers(room).find((p) => p.id === room.host);
+    const snapshot = buildRoomSnapshot(room, clients);
+    sendTo(ws, { type: 'room_joined', code: room.code, host: hostMe ? hostMe.username : me.username, hostId: room.host, players: players.map((p) => p.username), selfId: me.id, state: snapshot });
+    sendTo(ws, { type: 'init', selfId: me.id, players: players.filter((p) => p.id !== me.id), room: snapshot });
+    return true;
+  }
   leaveRoom(ws);
+  // Si la salida anterior cerró esta misma sala, nunca insertar en una referencia huérfana.
+  if (rooms.get(room.code) !== room) return false;
   room.members.add(ws);
   me.room = room.code;
+  me.roomJoinedAt = Date.now();
+  me.disconnectedAt = null;
+  if (!Number.isSafeInteger(room.revision)) room.revision = 0;
+  room.revision += 1;
   const players = roomPlayers(room);
   const hostMe = roomMembers(room).find((p) => p.id === room.host);
-  sendTo(ws, { type: 'room_joined', code: room.code, host: hostMe ? hostMe.username : me.username, players: players.map((p) => p.username), selfId: me.id });
-  sendTo(ws, { type: 'init', selfId: me.id, players: players.filter((p) => p.id !== me.id) });
-  const joinedPayload = { type: 'player_joined', player: { id: me.id, username: me.username, x: 0, y: 0, z: 16, yaw: 0, action: 'idle', health: 100 } };
+  const snapshot = buildRoomSnapshot(room, clients);
+  sendTo(ws, { type: 'room_joined', code: room.code, host: hostMe ? hostMe.username : me.username, hostId: room.host, players: players.map((p) => p.username), selfId: me.id, state: snapshot });
+  sendTo(ws, { type: 'init', selfId: me.id, players: players.filter((p) => p.id !== me.id), room: snapshot });
+  const joinedPayload = { type: 'player_joined', player: {
+    id: me.id, username: me.username,
+    x: Number.isFinite(me.x) ? me.x : 0,
+    y: Number.isFinite(me.y) ? me.y : 0,
+    z: Number.isFinite(me.z) ? me.z : 16,
+    yaw: Number.isFinite(me.yaw) ? me.yaw : 0,
+    action: 'idle',
+    health: Number.isFinite(me.health) ? Math.max(0, Math.min(100, me.health)) : 100,
+    seq: Number.isSafeInteger(me.stateSeq) ? me.stateSeq : 0,
+    connected: true
+  } };
   broadcastRoom(room, joinedPayload, ws);
   sendSpectators(room, joinedPayload);
   if (room.watchers.size > 0) sendTo(ws, { type: 'spec_stream', on: true });
   broadcastRoomUpdate(room);
+  return true;
 }
 
 wss.on('connection', (ws) => {
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
   const id = 'p_' + crypto.randomBytes(4).toString('hex');
   clients.set(ws, { id, username: 'Superviviente', room: null, friends: new Set(), x: 0, y: 0, z: 16, yaw: 0 });
   sendTo(ws, { type: 'init', selfId: id, players: [] });
@@ -1175,19 +1513,55 @@ wss.on('connection', (ws) => {
     try { msg = JSON.parse(message); } catch (e) { return; }
     const me = clients.get(ws);
     if (!me) return;
+    if (!me.joined && msg.type !== 'join' && msg.type !== 'ping') return;
 
     if (msg.type === 'join') {
-      let name = String(msg.username || 'Superviviente').slice(0, 20);
-      if (msg.token) {
+      // Una conexión solo puede fijar su identidad una vez.
+      if (me.joined) return;
+      const suppliedToken = String(msg.token || '').trim();
+      if (suppliedToken) {
         try {
-          const payload = jwt.verify(String(msg.token), JWT_SECRET);
-          name = String(payload.username || name).slice(0, 20);
-          me.accountId = payload.id;
-        } catch (e) { /* token no válido: sigue como invitado */ }
+          if (!dbReady) throw new Error('Database unavailable');
+          const identity = await resolveSocketIdentity(suppliedToken, {
+            verify: (token) => jwt.verify(token, JWT_SECRET),
+            findUser: async (accountId) => {
+              const result = await pool.query(
+                'SELECT id, username FROM users WHERE id = $1 LIMIT 1',
+                [accountId]
+              );
+              return result.rows[0] || null;
+            }
+          });
+          if (clients.get(ws) !== me || ws.readyState !== WebSocket.OPEN) return;
+          me.accountId = identity.accountId;
+          me.username = identity.username;
+          me.authenticated = true;
+        } catch (e) {
+          sendTo(ws, { type: 'auth_error', error: 'Sesión no válida. Vuelve a iniciar sesión.' });
+          ws.close(4001, 'Invalid authentication');
+          return;
+        }
+      } else {
+        // Los invitados no pueden elegir el nombre de una cuenta existente.
+        me.username = 'Invitado_' + me.id.slice(-6);
+        me.authenticated = false;
       }
-      me.username = name;
-      me.avatar = String(msg.avatar || '').slice(0, 16);
+      me.joined = true;
+      me.avatar = String(msg.avatar || me.avatar || '').slice(0, 16);
+      const resumed = me.authenticated
+        ? rebindDisconnectedSession({ socket: ws, client: me, clients, rooms, now: Date.now() })
+        : null;
       sendTo(ws, { type: 'global_history', messages: globalHistory });
+      if (resumed && resumed.room) {
+        const room = resumed.room;
+        const snapshot = buildRoomSnapshot(room, clients);
+        const players = roomPlayers(room);
+        const hostMe = roomMembers(room).find((p) => p.id === room.host && !p.disconnectedAt);
+        sendTo(ws, { type: 'room_joined', code: room.code, host: hostMe ? hostMe.username : '', hostId: room.host, players: players.map((p) => p.username), selfId: me.id, resumed: true, state: snapshot });
+        sendTo(ws, { type: 'init', selfId: me.id, players: players.filter((p) => p.id !== me.id), room: snapshot });
+        broadcastRoom(room, { type: 'player_reconnected', id: me.id, username: me.username, state: snapshot }, ws);
+        broadcastRoomUpdate(room);
+      }
       return;
     }
 
@@ -1207,21 +1581,36 @@ wss.on('connection', (ws) => {
 
     // ---------- mensajes privados (guardados; notifican si está conectado) ----------
     if (msg.type === 'dm') {
-      const to = String(msg.to || '').trim();
+      if (!me.authenticated || !Number.isSafeInteger(Number(me.accountId))) {
+        return sendTo(ws, { type: 'dm_error', error: 'Inicia sesión para enviar mensajes privados.' });
+      }
+      const to = String(msg.to || '').trim().slice(0, 40);
       const text = String(msg.text || '').trim().slice(0, 300);
       if (!to || !text) return;
-      if (to.toLowerCase() === me.username.toLowerCase()) return sendTo(ws, { type: 'dm_error', error: 'No puedes escribirte a ti mismo.' });
+      let recipient;
       try {
-        if (process.env.DATABASE_URL) {
-          await pool.query('INSERT INTO direct_messages (from_name, to_name, text) VALUES ($1, $2, $3)', [me.username, to, text]);
+        const lookup = await pool.query(
+          'SELECT id, username FROM users WHERE lower(username) = lower($1) LIMIT 2',
+          [to]
+        );
+        if (lookup.rows.length !== 1) {
+          return sendTo(ws, { type: 'dm_error', error: lookup.rows.length ? 'El nombre del destinatario no es único.' : 'No existe ese jugador.' });
         }
+        recipient = lookup.rows[0];
+        if (Number(recipient.id) === Number(me.accountId)) {
+          return sendTo(ws, { type: 'dm_error', error: 'No puedes escribirte a ti mismo.' });
+        }
+        await pool.query(
+          'INSERT INTO direct_messages (from_user_id, to_user_id, from_name, to_name, text) VALUES ($1, $2, $3, $4, $5)',
+          [me.accountId, recipient.id, me.username, recipient.username, text]
+        );
       } catch (err) {
         return sendTo(ws, { type: 'dm_error', error: 'No se pudo guardar el mensaje.' });
       }
-      const entry = { type: 'dm', from: me.username, avatar: me.avatar, to, text, ts: Date.now() };
+      const entry = { type: 'dm', from: me.username, avatar: me.avatar, to: recipient.username, text, ts: Date.now() };
       let delivered = false;
       for (const [w, c] of clients) {
-        if (c.username.toLowerCase() === to.toLowerCase() && w.readyState === WebSocket.OPEN) {
+        if (Number(c.accountId) === Number(recipient.id) && c.authenticated && w.readyState === WebSocket.OPEN) {
           w.send(JSON.stringify(entry));
           delivered = true;
         }
@@ -1231,17 +1620,29 @@ wss.on('connection', (ws) => {
     }
 
     if (msg.type === 'dm_history') {
-      const other = String(msg.with || '').trim();
-      if (!other || !process.env.DATABASE_URL) return sendTo(ws, { type: 'dm_history', with: other, messages: [] });
+      const other = String(msg.with || '').trim().slice(0, 40);
+      if (!me.authenticated || !other || !process.env.DATABASE_URL) {
+        return sendTo(ws, { type: 'dm_history', with: other, messages: [] });
+      }
       try {
+        const lookup = await pool.query(
+          'SELECT id, username FROM users WHERE lower(username) = lower($1) LIMIT 2',
+          [other]
+        );
+        if (lookup.rows.length !== 1) {
+          return sendTo(ws, { type: 'dm_error', error: 'No se encontró una cuenta única para esa conversación.' });
+        }
+        const otherId = Number(lookup.rows[0].id);
         const r = await pool.query(
           `SELECT from_name, to_name, text, created_at FROM direct_messages
-           WHERE (lower(from_name) = lower($1) AND lower(to_name) = lower($2))
-              OR (lower(from_name) = lower($2) AND lower(to_name) = lower($1))
+           WHERE (from_user_id = $1 AND to_user_id = $2)
+              OR (from_user_id = $2 AND to_user_id = $1)
            ORDER BY created_at DESC LIMIT 50`,
-          [me.username, other]
+          [me.accountId, otherId]
         );
-        sendTo(ws, { type: 'dm_history', with: other, messages: r.rows.reverse().map((x) => ({ from: x.from_name, to: x.to_name, text: x.text, ts: new Date(x.created_at).getTime() })) });
+        sendTo(ws, { type: 'dm_history', with: other, messages: r.rows.reverse().map((x) => ({
+          from: x.from_name, to: x.to_name, text: x.text, ts: new Date(x.created_at).getTime()
+        })) });
       } catch (err) {
         sendTo(ws, { type: 'dm_error', error: 'No se pudo cargar la conversación.' });
       }
@@ -1257,7 +1658,7 @@ wss.on('connection', (ws) => {
     }
 
     if (msg.type === 'room_create') {
-      const room = { code: roomCode(), host: me.id, members: new Set(), spectators: new Set(), watchers: new Set(), started: false, createdAt: Date.now() };
+      const room = { code: roomCode(), host: me.id, members: new Set(), spectators: new Set(), watchers: new Set(), started: false, revision: 1, zombies: [], zombieSeq: 0, zombieUpdatedAt: 0, createdAt: Date.now() };
       rooms.set(room.code, room);
       joinRoom(ws, room);
       return;
@@ -1267,8 +1668,16 @@ wss.on('connection', (ws) => {
       const code = String(msg.code || '').trim().toUpperCase();
       const room = rooms.get(code);
       if (!room) return sendTo(ws, { type: 'room_error', error: 'Esa sala no existe o ya se cerró.' });
-      if (room.members.size >= MAX_ROOM) return sendTo(ws, { type: 'room_error', error: 'La sala está llena.' });
-      joinRoom(ws, room);
+      const admission = checkRoomAdmission(
+        Array.from(room.members, (memberWs) => [memberWs, clients.get(memberWs)]),
+        { socket: ws, accountId: me.accountId, authenticated: me.authenticated },
+        MAX_ROOM
+      );
+      if (admission.reason === 'duplicate_account') {
+        return sendTo(ws, { type: 'room_error', error: 'Esta cuenta ya tiene una sesión dentro de esa sala.' });
+      }
+      if (admission.reason === 'full') return sendTo(ws, { type: 'room_error', error: 'La sala está llena.' });
+      if (!joinRoom(ws, room)) return sendTo(ws, { type: 'room_error', error: 'La sala cambió mientras intentabas entrar. Actualiza la lista.' });
       return;
     }
 
@@ -1289,16 +1698,39 @@ wss.on('connection', (ws) => {
     if (msg.type === 'spectate_friend') {
       const wanted = String(msg.target || '').trim().toLowerCase();
       if (!wanted) return;
-      if (wanted === me.username.toLowerCase()) return sendTo(ws, { type: 'spectate_error', error: 'No puedes verte a ti mismo.' });
-      let target = null; let targetWs = null;
-      for (const [w, c] of clients) {
-        if (w !== ws && c.username.toLowerCase() === wanted && c.room) { target = c; targetWs = w; break; }
+      if (!me.authenticated || !Number.isSafeInteger(Number(me.accountId))) {
+        return sendTo(ws, { type: 'spectate_error', error: 'Inicia sesión para usar el modo espectador.' });
       }
-      const troom = target ? rooms.get(target.room) : null;
+      if (wanted === me.username.toLowerCase()) return sendTo(ws, { type: 'spectate_error', error: 'No puedes verte a ti mismo.' });
+      const matches = [];
+      for (const [w, c] of clients) {
+        if (w !== ws && c.username.toLowerCase() === wanted && c.room && c.authenticated) matches.push([w, c]);
+      }
+      if (matches.length !== 1) {
+        return sendTo(ws, { type: 'spectate_error', error: matches.length ? 'Hay varias cuentas con ese nombre; no se puede identificar al jugador.' : 'Ese jugador no está en una partida ahora.' });
+      }
+      const [targetWs, target] = matches[0];
+      const troom = rooms.get(target.room);
       if (!troom) return sendTo(ws, { type: 'spectate_error', error: 'Ese jugador no está en una partida ahora.' });
-      // Regla: solo puedes ver la partida de quien te tiene como amigo
-      if (!target.friends || !target.friends.has(me.username.toLowerCase())) {
-        return sendTo(ws, { type: 'spectate_error', error: 'Solo puedes ver la partida de jugadores que te tienen como amigo.' });
+      // La autorización se consulta en la base de datos; no se confía en la lista enviada por el navegador.
+      try {
+        const friendship = await pool.query(
+          `SELECT 1 FROM friend_requests
+           WHERE status = 'aceptada'
+             AND ((from_user_id = $1 AND to_user_id = $2)
+               OR (from_user_id = $2 AND to_user_id = $1))
+           LIMIT 1`,
+          [target.accountId, me.accountId]
+        );
+        if (!friendship.rows.length) {
+          return sendTo(ws, { type: 'spectate_error', error: 'Solo puedes ver partidas de jugadores que sean tus amigos.' });
+        }
+        // Revalidar ambos sockets después del await para no adjuntar conexiones cerradas o movidas.
+        if (clients.get(ws) !== me || ws.readyState !== WebSocket.OPEN ||
+            clients.get(targetWs) !== target || target.room !== troom.code ||
+            rooms.get(troom.code) !== troom) return;
+      } catch (err) {
+        return sendTo(ws, { type: 'spectate_error', error: 'No se pudo verificar la amistad.' });
       }
       if (!troom.started) return sendTo(ws, { type: 'spectate_error', error: 'Su partida todavía no empezó.' });
       if (troom.spectators.size >= MAX_SPECTATORS) return sendTo(ws, { type: 'spectate_error', error: 'Ya hay demasiados espectadores en esa partida.' });
@@ -1321,6 +1753,17 @@ wss.on('connection', (ws) => {
     const room = me.room ? rooms.get(me.room) : null;
     if (!room) return; // sin sala no hay sincronización
 
+    // Solo el anfitrión puede publicar el estado autoritativo de infectados.
+    // El servidor valida y conserva la última instantánea para entradas y reconexiones.
+    if (msg.type === 'zombie_state') {
+      const accepted = acceptHostZombieSnapshot(room, me.id, msg.z, Date.now());
+      if (!accepted) return;
+      broadcastRoom(room, {
+        type: 'zombie_state', hostId: me.id, seq: accepted.seq, z: accepted.zombies
+      }, ws);
+      return;
+    }
+
     // Un jugador caído pide ver los infectados del compañero al que observa
     if (msg.type === 'spec_watch') {
       if (msg.on) room.watchers.add(ws); else room.watchers.delete(ws);
@@ -1338,22 +1781,37 @@ wss.on('connection', (ws) => {
 
     // Iniciar partida: avisa a todos los de la sala (aunque sea un solo jugador)
     if (msg.type === 'room_start') {
+      if (room.host !== me.id || me.disconnectedAt) {
+        return sendTo(ws, { type: 'room_error', error: 'Solo el anfitrión actual puede iniciar la partida.' });
+      }
       room.started = true;
-      broadcastRoom(room, { type: 'room_started', code: room.code, by: me.username, members: roomMembers(room).map((p) => p.username) });
+      room.revision = (Number(room.revision) || 0) + 1;
+      const state = buildRoomSnapshot(room, clients);
+      broadcastRoom(room, { type: 'room_started', code: room.code, by: me.username, members: roomMembers(room).map((p) => p.username), state });
       return;
     }
 
     if (msg.type === 'move') {
+      const coords = [msg.x, msg.y, msg.z, msg.yaw];
+      if (!coords.every((v) => typeof v === 'number' && Number.isFinite(v) && Math.abs(v) <= 100000)) return;
       me.x = msg.x; me.y = msg.y; me.z = msg.z; me.yaw = msg.yaw;
-      if (typeof msg.health === 'number') me.health = msg.health;
-      const movedPayload = { type: 'player_moved', id: me.id, x: msg.x, y: msg.y, z: msg.z, yaw: msg.yaw, action: msg.action, health: msg.health };
+      me.stateSeq = Number.isSafeInteger(me.stateSeq) ? me.stateSeq + 1 : 1;
+      if (typeof msg.health === 'number' && Number.isFinite(msg.health)) me.health = Math.max(0, Math.min(100, msg.health));
+      const action = typeof msg.action === 'string' ? msg.action.slice(0, 24) : 'idle';
+      const movedPayload = { type: 'player_moved', id: me.id, seq: me.stateSeq, x: me.x, y: me.y, z: me.z, yaw: me.yaw, action, health: me.health };
       broadcastRoom(room, movedPayload, ws);
       sendSpectators(room, movedPayload);
       return;
     }
 
     if (msg.type === 'shoot') {
-      broadcastRoom(room, { type: 'player_shoot', id: me.id, origin: msg.origin, direction: msg.direction, weapon: msg.weapon }, ws);
+      const validVector = (v) => v && typeof v === 'object' &&
+        ['x', 'y', 'z'].every((k) => typeof v[k] === 'number' && Number.isFinite(v[k]) && Math.abs(v[k]) <= 100000);
+      if (!validVector(msg.origin) || !validVector(msg.direction)) return;
+      broadcastRoom(room, {
+        type: 'player_shoot', id: me.id, origin: msg.origin,
+        direction: msg.direction, weapon: String(msg.weapon || '').slice(0, 40)
+      }, ws);
       return;
     }
 
@@ -1390,23 +1848,98 @@ wss.on('connection', (ws) => {
       return;
     }
 
+    // Invitaciones de dúo: el servidor valida amistad y presencia en la misma sala.
+    if (msg.type === 'duo_invite') {
+      const room = me.room ? rooms.get(me.room) : null;
+      if (!me.authenticated || !room || !dbReady) {
+        sendTo(ws, { type: 'duo_invite_error', error: 'Debes estar conectado a una sala con tu cuenta para invitar.' });
+        return;
+      }
+      const recipient = findUniqueSocketRecipient(
+        Array.from(room.members, (memberWs) => [memberWs, clients.get(memberWs)]),
+        { sender: ws, targetUsername: String(msg.to || ''), openState: WebSocket.OPEN }
+      );
+      if (!recipient) {
+        sendTo(ws, { type: 'duo_invite_error', error: 'Ese amigo no está conectado en esta sala.' });
+        return;
+      }
+      const [targetWs, target] = recipient;
+      if (!target.authenticated || !Number.isSafeInteger(Number(target.accountId))) {
+        sendTo(ws, { type: 'duo_invite_error', error: 'El amigo debe entrar con su cuenta.' });
+        return;
+      }
+      try {
+        const friendship = await pool.query(
+          `SELECT id FROM friend_requests
+           WHERE status = 'aceptada'
+             AND ((from_user_id = $1 AND to_user_id = $2)
+               OR (from_user_id = $2 AND to_user_id = $1))
+           LIMIT 1`,
+          [me.accountId, target.accountId]
+        );
+        if (!friendship.rows.length) {
+          sendTo(ws, { type: 'duo_invite_error', error: 'Solo puedes invitar a amigos que hayan aceptado tu solicitud.' });
+          return;
+        }
+        if (clients.get(ws) !== me || clients.get(targetWs) !== target ||
+            ws.readyState !== WebSocket.OPEN || targetWs.readyState !== WebSocket.OPEN ||
+            me.room !== target.room) return;
+        sendTo(targetWs, {
+          type: 'duo_invite',
+          from: me.username,
+          to: target.username,
+          accepted: !!msg.accepted
+        });
+      } catch (_) {
+        sendTo(ws, { type: 'duo_invite_error', error: 'No se pudo validar la amistad. Inténtalo de nuevo.' });
+      }
+      return;
+    }
+
     // Chat de voz (WebRTC): solo se reenvía la señalización entre jugadores de la MISMA sala
     if (msg.type === 'rtc_signal') {
       const vroom = me.room ? rooms.get(me.room) : null;
       if (!vroom) return;
       if (JSON.stringify(msg.data || {}).length > 8000) return;
-      const to = String(msg.to || '');
-      for (const w of vroom.members) {
-        const c = clients.get(w);
-        if (c && c.username === to && w !== ws && w.readyState === WebSocket.OPEN) {
-          w.send(JSON.stringify({ type: 'rtc_signal', from: me.username, data: msg.data }));
+      const recipient = findUniqueSocketRecipient(
+        Array.from(vroom.members, (w) => [w, clients.get(w)]),
+        {
+          sender: ws,
+          targetId: String(msg.toId || ''),
+          targetUsername: String(msg.to || ''),
+          openState: WebSocket.OPEN
         }
+      );
+      if (!recipient) return;
+      const [targetWs] = recipient;
+      sendTo(targetWs, { type: 'rtc_signal', from: me.username, fromId: me.id, data: msg.data });
+      return;
+    }
+
+    // Regalos de inventario: solo el destinatario de esta misma sala los recibe.
+    if (msg.type === 'ammo_gift' || msg.type === 'heal_gift') {
+      const targetId = typeof msg.targetId === 'string' ? msg.targetId.slice(0, 80) : '';
+      const targetWs = Array.from(room.members).find((memberWs) => {
+        const member = clients.get(memberWs);
+        return member && member.id === targetId && !member.disconnectedAt;
+      });
+      if (!targetWs || targetWs === ws) return;
+      if (msg.type === 'ammo_gift') {
+        const ammoType = ['ammo_pistol', 'ammo_rifle'].includes(msg.ammoType) ? msg.ammoType : null;
+        const qty = Number(msg.qty);
+        const allowedQty = ammoType === 'ammo_pistol' ? 8 : ammoType === 'ammo_rifle' ? 15 : 0;
+        if (!ammoType || qty !== allowedQty) return;
+        sendTo(targetWs, { type: 'ammo_gift', id: me.id, from: me.username, ammoType, qty });
+      } else {
+        const hp = Number(msg.hp);
+        if (hp !== 30 && hp !== 65) return;
+        sendTo(targetWs, { type: 'heal_gift', id: me.id, from: me.username, hp });
       }
       return;
     }
 
-    // Mensajes de equipo (multijugador extendido): se reenvían a la sala
-    if (['ammo_gift','beacon_flare','heal_gift','radar_ping','tactical_ping','team_emote','vehicle_horn','zombie_eliminated'].includes(msg.type)) {
+    // Avisos visuales y tácticos: se reenvían al resto de la sala.
+    if (['beacon_flare','radar_ping','tactical_ping','team_emote','vehicle_horn','zombie_eliminated'].includes(msg.type)) {
       broadcastRoom(room, { ...msg, id: me.id, username: me.username }, ws);
       return;
     }
@@ -1439,7 +1972,26 @@ wss.on('connection', (ws) => {
   });
 
   ws.on('close', () => {
+    const disconnected = clients.get(ws);
     stopSpectating(ws, 'close', false);
+    if (disconnected && disconnected.authenticated && disconnected.room) {
+      const room = rooms.get(disconnected.room);
+      if (room && room.members.has(ws)) {
+        disconnected.disconnectedAt = Date.now();
+        room.watchers.delete(ws);
+        disconnected.reconnectTimer = setTimeout(() => {
+          if (clients.get(ws) !== disconnected || !disconnected.disconnectedAt) return;
+          leaveRoom(ws);
+          clients.delete(ws);
+        }, RECONNECT_GRACE_MS);
+        disconnected.reconnectTimer.unref?.();
+        room.host = electRoomHost(room, clients, room.host);
+        room.revision = (Number(room.revision) || 0) + 1;
+        broadcastRoom(room, { type: 'player_disconnected', id: disconnected.id, username: disconnected.username, reconnectWindowMs: RECONNECT_GRACE_MS });
+        broadcastRoomUpdate(room);
+        return;
+      }
+    }
     leaveRoom(ws);
     clients.delete(ws);
   });

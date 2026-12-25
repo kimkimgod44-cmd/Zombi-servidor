@@ -1,0 +1,22 @@
+name: Validate Zombi servidor changes
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [fix/account-isolation-and-stats]
+
+jobs:
+  syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run database and server input guard tests
+        run: node --test tests/*.test.cjs
+      - name: Check JWT guard syntax
+        run: node --check jwt-secret-guard.cjs
+      - name: Check backend syntax
+        run: node --check server.js
