@@ -610,6 +610,17 @@ app.post('/api/saves/cloud-save', async (req, res) => {
   const validation = validateCloudSave(req.body || {});
   if (!validation.ok) return res.status(400).json({ error: validation.error });
   const { slot, serialized } = validation;
+  let incomingUpdatedAt;
+  try {
+    const parsedSave = JSON.parse(serialized);
+    const parsedTime = Date.parse(parsedSave.updatedAt);
+    if (!Number.isFinite(parsedTime)) {
+      return res.status(400).json({ error: 'La partida no contiene una fecha de actualización válida.' });
+    }
+    incomingUpdatedAt = new Date(parsedTime).toISOString();
+  } catch (_) {
+    return res.status(400).json({ error: 'Los datos de la partida no son válidos.' });
+  }
 
   try {
     const r = await pool.query(`
@@ -618,10 +629,16 @@ app.post('/api/saves/cloud-save', async (req, res) => {
       ON CONFLICT (user_id, save_slot) DO UPDATE SET
         save_data = EXCLUDED.save_data,
         updated_at = CURRENT_TIMESTAMP
+      WHERE COALESCE(
+        NULLIF(cloud_saves.save_data->>'updatedAt', '')::timestamptz,
+        cloud_saves.updated_at
+      ) <= $4::timestamptz
       RETURNING user_id
-    `, [auth.id, slot, serialized]);
+    `, [auth.id, slot, serialized, incomingUpdatedAt]);
     if (r.rowCount === 0) {
-      return res.status(404).json({ error: 'La cuenta ya no existe.' });
+      const exists = await pool.query('SELECT 1 FROM users WHERE id = $1', [auth.id]);
+      if (!exists.rows.length) return res.status(404).json({ error: 'La cuenta ya no existe.' });
+      return res.status(409).json({ error: 'Existe una partida más reciente en la nube. Se conservaron esos datos.' });
     }
     res.json({ success: true, message: 'Partida sincronizada en Neon Cloud.' });
   } catch (err) {
