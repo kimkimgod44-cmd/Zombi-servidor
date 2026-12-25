@@ -1227,7 +1227,7 @@ app.get('/api/health', (req, res) => {
 //    Cada jugador entra a una sala-mundo. Movimiento, disparos y chat
 //    solo llegan a los jugadores de esa sala.
 // ========================================================
-const wss = new WebSocketServer({ server });
+const wss = new WebSocketServer({ server, maxPayload: 64 * 1024 });
 const clients = new Map();   // ws -> { id, username, room }
 const rooms = new Map();     // code -> { code, host, members: Set<ws>, spectators: Set<ws>, watchers: Set<ws>, started, createdAt }
 const MAX_SPECTATORS = 10;
@@ -1562,16 +1562,25 @@ wss.on('connection', (ws) => {
     }
 
     if (msg.type === 'move') {
+      const coords = [msg.x, msg.y, msg.z, msg.yaw];
+      if (!coords.every((v) => typeof v === 'number' && Number.isFinite(v) && Math.abs(v) <= 100000)) return;
       me.x = msg.x; me.y = msg.y; me.z = msg.z; me.yaw = msg.yaw;
-      if (typeof msg.health === 'number') me.health = msg.health;
-      const movedPayload = { type: 'player_moved', id: me.id, x: msg.x, y: msg.y, z: msg.z, yaw: msg.yaw, action: msg.action, health: msg.health };
+      if (typeof msg.health === 'number' && Number.isFinite(msg.health)) me.health = Math.max(0, Math.min(100, msg.health));
+      const action = typeof msg.action === 'string' ? msg.action.slice(0, 24) : 'idle';
+      const movedPayload = { type: 'player_moved', id: me.id, x: me.x, y: me.y, z: me.z, yaw: me.yaw, action, health: me.health };
       broadcastRoom(room, movedPayload, ws);
       sendSpectators(room, movedPayload);
       return;
     }
 
     if (msg.type === 'shoot') {
-      broadcastRoom(room, { type: 'player_shoot', id: me.id, origin: msg.origin, direction: msg.direction, weapon: msg.weapon }, ws);
+      const validVector = (v) => v && typeof v === 'object' &&
+        ['x', 'y', 'z'].every((k) => typeof v[k] === 'number' && Number.isFinite(v[k]) && Math.abs(v[k]) <= 100000);
+      if (!validVector(msg.origin) || !validVector(msg.direction)) return;
+      broadcastRoom(room, {
+        type: 'player_shoot', id: me.id, origin: msg.origin,
+        direction: msg.direction, weapon: String(msg.weapon || '').slice(0, 40)
+      }, ws);
       return;
     }
 
