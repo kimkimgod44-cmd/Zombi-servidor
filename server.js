@@ -1507,16 +1507,35 @@ wss.on('connection', (ws) => {
     if (msg.type === 'spectate_friend') {
       const wanted = String(msg.target || '').trim().toLowerCase();
       if (!wanted) return;
-      if (wanted === me.username.toLowerCase()) return sendTo(ws, { type: 'spectate_error', error: 'No puedes verte a ti mismo.' });
-      let target = null; let targetWs = null;
-      for (const [w, c] of clients) {
-        if (w !== ws && c.username.toLowerCase() === wanted && c.room) { target = c; targetWs = w; break; }
+      if (!me.authenticated || !Number.isSafeInteger(Number(me.accountId))) {
+        return sendTo(ws, { type: 'spectate_error', error: 'Inicia sesión para usar el modo espectador.' });
       }
-      const troom = target ? rooms.get(target.room) : null;
+      if (wanted === me.username.toLowerCase()) return sendTo(ws, { type: 'spectate_error', error: 'No puedes verte a ti mismo.' });
+      const matches = [];
+      for (const [w, c] of clients) {
+        if (w !== ws && c.username.toLowerCase() === wanted && c.room && c.authenticated) matches.push([w, c]);
+      }
+      if (matches.length !== 1) {
+        return sendTo(ws, { type: 'spectate_error', error: matches.length ? 'Hay varias cuentas con ese nombre; no se puede identificar al jugador.' : 'Ese jugador no está en una partida ahora.' });
+      }
+      const [targetWs, target] = matches[0];
+      const troom = rooms.get(target.room);
       if (!troom) return sendTo(ws, { type: 'spectate_error', error: 'Ese jugador no está en una partida ahora.' });
-      // Regla: solo puedes ver la partida de quien te tiene como amigo
-      if (!target.friends || !target.friends.has(me.username.toLowerCase())) {
-        return sendTo(ws, { type: 'spectate_error', error: 'Solo puedes ver la partida de jugadores que te tienen como amigo.' });
+      // La autorización se consulta en la base de datos; no se confía en la lista enviada por el navegador.
+      try {
+        const friendship = await pool.query(
+          `SELECT 1 FROM friend_requests
+           WHERE status = 'aceptada'
+             AND ((lower(from_name) = lower($1) AND lower(to_name) = lower($2))
+               OR (lower(from_name) = lower($2) AND lower(to_name) = lower($1)))
+           LIMIT 1`,
+          [target.username, me.username]
+        );
+        if (!friendship.rows.length) {
+          return sendTo(ws, { type: 'spectate_error', error: 'Solo puedes ver partidas de jugadores que sean tus amigos.' });
+        }
+      } catch (err) {
+        return sendTo(ws, { type: 'spectate_error', error: 'No se pudo verificar la amistad.' });
       }
       if (!troom.started) return sendTo(ws, { type: 'spectate_error', error: 'Su partida todavía no empezó.' });
       if (troom.spectators.size >= MAX_SPECTATORS) return sendTo(ws, { type: 'spectate_error', error: 'Ya hay demasiados espectadores en esa partida.' });
