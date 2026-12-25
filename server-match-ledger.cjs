@@ -61,7 +61,12 @@ function normalizeMatchLedger(input) {
   if (ids.length > MAX_RUNS) throw new RangeError('El registro supera el máximo de partidas.');
   const runs = {};
   for (const id of ids.sort()) runs[id] = normalizeRun(id, input.runs[id]);
-  const normalized = { version: 1, legacy: normalizeLegacy(input.legacy), runs };
+  const streakUpdatedAt = input.streakUpdatedAt === undefined ? 0 : input.streakUpdatedAt;
+  const streakEventId = input.streakEventId === undefined ? '' : input.streakEventId;
+  if (!validCount(streakUpdatedAt) || typeof streakEventId !== 'string' || streakEventId.length > 160) {
+    throw new TypeError('El evento de racha no es válido.');
+  }
+  const normalized = { version: 1, legacy: normalizeLegacy(input.legacy), streakUpdatedAt, streakEventId, runs };
   if (Buffer.byteLength(JSON.stringify(normalized), 'utf8') > MAX_SERIALIZED) {
     throw new RangeError('El registro de partidas supera el tamaño permitido.');
   }
@@ -72,7 +77,17 @@ function mergeMatchLedgers(left, right) {
   const a = normalizeMatchLedger(left);
   const b = normalizeMatchLedger(right);
   const legacy = {};
-  for (const key of LEGACY_COUNTERS) legacy[key] = Math.max(a.legacy[key], b.legacy[key]);
+  for (const key of LEGACY_COUNTERS) {
+    if (key !== 'victoryStreak') legacy[key] = Math.max(a.legacy[key], b.legacy[key]);
+  }
+  const aWinsStreak = a.streakUpdatedAt > b.streakUpdatedAt ||
+    (a.streakUpdatedAt === b.streakUpdatedAt && a.streakEventId > b.streakEventId);
+  const sameStreakEvent = a.streakUpdatedAt === b.streakUpdatedAt && a.streakEventId === b.streakEventId;
+  legacy.victoryStreak = sameStreakEvent
+    ? Math.max(a.legacy.victoryStreak, b.legacy.victoryStreak)
+    : (aWinsStreak ? a.legacy.victoryStreak : b.legacy.victoryStreak);
+  const streakUpdatedAt = Math.max(a.streakUpdatedAt, b.streakUpdatedAt);
+  const streakEventId = aWinsStreak || sameStreakEvent ? a.streakEventId : b.streakEventId;
   const ids = [...new Set([...Object.keys(a.runs), ...Object.keys(b.runs)])].sort();
   if (ids.length > MAX_RUNS) throw new RangeError('La combinación supera el máximo de partidas.');
   const runs = {};
@@ -96,7 +111,7 @@ function mergeMatchLedgers(left, right) {
       endedAt: Math.max(x.endedAt, y.endedAt)
     };
   }
-  const merged = { version: 1, legacy, runs };
+  const merged = { version: 1, legacy, streakUpdatedAt, streakEventId, runs };
   if (Buffer.byteLength(JSON.stringify(merged), 'utf8') > MAX_SERIALIZED) {
     throw new RangeError('El registro combinado supera el tamaño permitido.');
   }
