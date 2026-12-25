@@ -12,6 +12,11 @@ function validCount(value) {
   return Number.isSafeInteger(value) && value >= 0 && value <= MAX_COUNTER;
 }
 
+// Las marcas de tiempo son milisegundos Unix y no comparten el límite de los contadores.
+function validTimestamp(value) {
+  return Number.isSafeInteger(value) && value >= 0 && value <= 8_640_000_000_000_000;
+}
+
 function normalizeLegacy(input) {
   if (input !== undefined && (!input || typeof input !== 'object' || Array.isArray(input))) {
     throw new TypeError('El bloque de estadísticas antiguas no es válido.');
@@ -43,7 +48,7 @@ function normalizeRun(id, input) {
     if (!validCount(value)) throw new TypeError('Un contador de partida no es válido.');
     run[key] = value;
   }
-  if (input.endedAt !== undefined && !validCount(input.endedAt)) throw new TypeError('La fecha de partida no es válida.');
+  if (input.endedAt !== undefined && !validTimestamp(input.endedAt)) throw new TypeError('La fecha de partida no es válida.');
   if (input.completed !== undefined && typeof input.completed !== 'boolean') throw new TypeError('El estado de partida no es válido.');
   if (input.victory !== undefined && typeof input.victory !== 'boolean') throw new TypeError('El resultado de victoria no es válido.');
   run.completed = input.completed === true || input.victory === true;
@@ -63,7 +68,7 @@ function normalizeMatchLedger(input) {
   for (const id of ids.sort()) runs[id] = normalizeRun(id, input.runs[id]);
   const streakUpdatedAt = input.streakUpdatedAt === undefined ? 0 : input.streakUpdatedAt;
   const streakEventId = input.streakEventId === undefined ? '' : input.streakEventId;
-  if (!validCount(streakUpdatedAt) || typeof streakEventId !== 'string' || streakEventId.length > 160) {
+  if (!validTimestamp(streakUpdatedAt) || typeof streakEventId !== 'string' || streakEventId.length > 160) {
     throw new TypeError('El evento de racha no es válido.');
   }
   const normalized = { version: 1, legacy: normalizeLegacy(input.legacy), streakUpdatedAt, streakEventId, runs };
