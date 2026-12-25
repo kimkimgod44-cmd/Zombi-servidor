@@ -1,4 +1,4 @@
-// Validación no destructiva del esquema de cuentas antes de ejecutar migraciones.
+// Valida el esquema propio de la aplicación, aislado de las tablas heredadas en public.
 const REQUIRED_USERS_COLUMNS = Object.freeze(['id', 'email', 'password_hash', 'username']);
 
 function validateUsersSchema(columns) {
