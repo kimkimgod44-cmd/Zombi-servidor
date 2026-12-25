@@ -117,11 +117,16 @@ async function initDB() {
 
       CREATE TABLE IF NOT EXISTS direct_messages (
         id SERIAL PRIMARY KEY,
+        from_user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+        to_user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
         from_name VARCHAR(40) NOT NULL,
         to_name VARCHAR(40) NOT NULL,
         text VARCHAR(300) NOT NULL,
         created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
       );
+      ALTER TABLE direct_messages ADD COLUMN IF NOT EXISTS from_user_id INTEGER REFERENCES users(id) ON DELETE CASCADE;
+      ALTER TABLE direct_messages ADD COLUMN IF NOT EXISTS to_user_id INTEGER REFERENCES users(id) ON DELETE CASCADE;
+      CREATE INDEX IF NOT EXISTS dm_users_created_idx ON direct_messages (from_user_id, to_user_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS dm_from_to_idx ON direct_messages (lower(from_name), lower(to_name));
       CREATE TABLE IF NOT EXISTS identity_claims (
         player_id VARCHAR(20) NOT NULL,
@@ -1348,15 +1353,29 @@ wss.on('connection', (ws) => {
     if (!me) return;
 
     if (msg.type === 'join') {
-      let name = String(msg.username || 'Superviviente').slice(0, 20);
-      if (msg.token) {
+      // Una conexión solo puede fijar su identidad una vez.
+      if (me.joined) return;
+      const suppliedToken = String(msg.token || '').trim();
+      if (suppliedToken) {
         try {
-          const payload = jwt.verify(String(msg.token), JWT_SECRET);
-          name = String(payload.username || name).slice(0, 20);
-          me.accountId = payload.id;
-        } catch (e) { /* token no válido: sigue como invitado */ }
+          const payload = jwt.verify(suppliedToken, JWT_SECRET);
+          const accountId = Number(payload.id);
+          const accountName = String(payload.username || '').trim();
+          if (!Number.isSafeInteger(accountId) || accountId <= 0 || !accountName) throw new Error('Invalid account identity');
+          me.accountId = accountId;
+          me.username = accountName.slice(0, 40);
+          me.authenticated = true;
+        } catch (e) {
+          sendTo(ws, { type: 'auth_error', error: 'Sesión no válida. Vuelve a iniciar sesión.' });
+          ws.close(4001, 'Invalid authentication');
+          return;
+        }
+      } else {
+        // Los invitados no pueden elegir el nombre de una cuenta existente.
+        me.username = 'Invitado_' + me.id.slice(-6);
+        me.authenticated = false;
       }
-      me.username = name;
+      me.joined = true;
       me.avatar = String(msg.avatar || '').slice(0, 16);
       sendTo(ws, { type: 'global_history', messages: globalHistory });
       return;
@@ -1378,21 +1397,36 @@ wss.on('connection', (ws) => {
 
     // ---------- mensajes privados (guardados; notifican si está conectado) ----------
     if (msg.type === 'dm') {
-      const to = String(msg.to || '').trim();
+      if (!me.authenticated || !Number.isSafeInteger(Number(me.accountId))) {
+        return sendTo(ws, { type: 'dm_error', error: 'Inicia sesión para enviar mensajes privados.' });
+      }
+      const to = String(msg.to || '').trim().slice(0, 40);
       const text = String(msg.text || '').trim().slice(0, 300);
       if (!to || !text) return;
-      if (to.toLowerCase() === me.username.toLowerCase()) return sendTo(ws, { type: 'dm_error', error: 'No puedes escribirte a ti mismo.' });
+      let recipient;
       try {
-        if (process.env.DATABASE_URL) {
-          await pool.query('INSERT INTO direct_messages (from_name, to_name, text) VALUES ($1, $2, $3)', [me.username, to, text]);
+        const lookup = await pool.query(
+          'SELECT id, username FROM users WHERE lower(username) = lower($1) LIMIT 2',
+          [to]
+        );
+        if (lookup.rows.length !== 1) {
+          return sendTo(ws, { type: 'dm_error', error: lookup.rows.length ? 'El nombre del destinatario no es único.' : 'No existe ese jugador.' });
         }
+        recipient = lookup.rows[0];
+        if (Number(recipient.id) === Number(me.accountId)) {
+          return sendTo(ws, { type: 'dm_error', error: 'No puedes escribirte a ti mismo.' });
+        }
+        await pool.query(
+          'INSERT INTO direct_messages (from_user_id, to_user_id, from_name, to_name, text) VALUES ($1, $2, $3, $4, $5)',
+          [me.accountId, recipient.id, me.username, recipient.username, text]
+        );
       } catch (err) {
         return sendTo(ws, { type: 'dm_error', error: 'No se pudo guardar el mensaje.' });
       }
-      const entry = { type: 'dm', from: me.username, avatar: me.avatar, to, text, ts: Date.now() };
+      const entry = { type: 'dm', from: me.username, avatar: me.avatar, to: recipient.username, text, ts: Date.now() };
       let delivered = false;
       for (const [w, c] of clients) {
-        if (c.username.toLowerCase() === to.toLowerCase() && w.readyState === WebSocket.OPEN) {
+        if (Number(c.accountId) === Number(recipient.id) && c.authenticated && w.readyState === WebSocket.OPEN) {
           w.send(JSON.stringify(entry));
           delivered = true;
         }
@@ -1402,17 +1436,29 @@ wss.on('connection', (ws) => {
     }
 
     if (msg.type === 'dm_history') {
-      const other = String(msg.with || '').trim();
-      if (!other || !process.env.DATABASE_URL) return sendTo(ws, { type: 'dm_history', with: other, messages: [] });
+      const other = String(msg.with || '').trim().slice(0, 40);
+      if (!me.authenticated || !other || !process.env.DATABASE_URL) {
+        return sendTo(ws, { type: 'dm_history', with: other, messages: [] });
+      }
       try {
+        const lookup = await pool.query(
+          'SELECT id, username FROM users WHERE lower(username) = lower($1) LIMIT 2',
+          [other]
+        );
+        if (lookup.rows.length !== 1) {
+          return sendTo(ws, { type: 'dm_error', error: 'No se encontró una cuenta única para esa conversación.' });
+        }
+        const otherId = Number(lookup.rows[0].id);
         const r = await pool.query(
           `SELECT from_name, to_name, text, created_at FROM direct_messages
-           WHERE (lower(from_name) = lower($1) AND lower(to_name) = lower($2))
-              OR (lower(from_name) = lower($2) AND lower(to_name) = lower($1))
+           WHERE (from_user_id = $1 AND to_user_id = $2)
+              OR (from_user_id = $2 AND to_user_id = $1)
            ORDER BY created_at DESC LIMIT 50`,
-          [me.username, other]
+          [me.accountId, otherId]
         );
-        sendTo(ws, { type: 'dm_history', with: other, messages: r.rows.reverse().map((x) => ({ from: x.from_name, to: x.to_name, text: x.text, ts: new Date(x.created_at).getTime() })) });
+        sendTo(ws, { type: 'dm_history', with: other, messages: r.rows.reverse().map((x) => ({
+          from: x.from_name, to: x.to_name, text: x.text, ts: new Date(x.created_at).getTime()
+        })) });
       } catch (err) {
         sendTo(ws, { type: 'dm_error', error: 'No se pudo cargar la conversación.' });
       }
