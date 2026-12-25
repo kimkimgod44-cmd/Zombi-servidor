@@ -1160,9 +1160,14 @@ app.get('/api/friends', async (req, res) => {
   if (!requireDB(res)) return;
   try {
     const r = await pool.query(
-      `SELECT from_name, to_name, status FROM friend_requests
-       WHERE from_user_id = $1 OR to_user_id = $1
-       ORDER BY created_at DESC LIMIT 200`, [auth.id]);
+      `SELECT COALESCE(sender.username, fr.from_name) AS from_name,
+              COALESCE(recipient.username, fr.to_name) AS to_name,
+              fr.status
+       FROM friend_requests fr
+       LEFT JOIN users sender ON sender.id = fr.from_user_id
+       LEFT JOIN users recipient ON recipient.id = fr.to_user_id
+       WHERE fr.from_user_id = $1 OR fr.to_user_id = $1
+       ORDER BY fr.created_at DESC LIMIT 200`, [auth.id]);
     res.json({ friends: r.rows });
   } catch (err) {
     res.status(500).json({ error: 'No se pudieron cargar los amigos.' });
