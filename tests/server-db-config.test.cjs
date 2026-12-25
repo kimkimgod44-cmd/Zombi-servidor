@@ -19,3 +19,8 @@ test('preserves unrelated PostgreSQL URL parameters', () => {
   assert.equal(normalized.searchParams.get('sslmode'), 'verify-full');
   assert.equal(normalized.searchParams.get('application_name'), 'dead-horizon');
 });
+
+test('does not fall back to public tables in an explicitly isolated schema', () => {
+  const config = createDatabaseConfig('postgresql://example.invalid/db', 'dead_horizon_stage', false);
+  assert.equal(config.options, '-c search_path=dead_horizon_stage');
+});
