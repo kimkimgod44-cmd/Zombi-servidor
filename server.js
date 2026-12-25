@@ -1,5 +1,6 @@
 const express = require('express');
 const { validateLeaderboardSubmission, validateCloudSave } = require('./server-input-guards.cjs');
+const { normalizeMatchLedger, mergeMatchLedgers } = require('./server-match-ledger.cjs');
 const cors = require('cors');
 const http = require('http');
 const crypto = require('crypto');
@@ -757,6 +758,60 @@ app.get('/api/users/recent', async (req, res) => {
 });
 
 // Descarga todas las partidas en la nube de la cuenta (requiere sesión)
+
+// Sincronización acumulativa de estadísticas por partida.
+// El bloqueo de fila hace que dos dispositivos puedan fusionar en paralelo sin pisarse.
+app.post('/api/saves/match-ledger', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  const userId = Number(auth.id);
+  if (!Number.isSafeInteger(userId) || userId <= 0) {
+    return res.status(401).json({ error: 'La sesión no identifica una cuenta válida.' });
+  }
+
+  let incoming;
+  try {
+    incoming = normalizeMatchLedger(req.body?.ledger);
+  } catch (err) {
+    return res.status(400).json({ error: err.message || 'El registro de partidas no es válido.' });
+  }
+
+  let client;
+  let transactionStarted = false;
+  try {
+    client = await pool.connect();
+    await client.query('BEGIN');
+    transactionStarted = true;
+    const emptyLedger = JSON.stringify({ version: 1, legacy: {}, runs: {} });
+    await client.query(
+      "INSERT INTO cloud_saves (user_id, save_slot, save_data) VALUES ($1, 'stats-ledger', $2::jsonb) ON CONFLICT (user_id, save_slot) DO NOTHING",
+      [userId, emptyLedger]
+    );
+    const current = await client.query(
+      "SELECT save_data FROM cloud_saves WHERE user_id = $1 AND save_slot = 'stats-ledger' FOR UPDATE",
+      [userId]
+    );
+    if (!current.rows.length) throw new Error('No se pudo bloquear el registro de estadísticas.');
+    const merged = mergeMatchLedgers(normalizeMatchLedger(current.rows[0].save_data), incoming);
+    await client.query(
+      "UPDATE cloud_saves SET save_data = $2::jsonb, updated_at = CURRENT_TIMESTAMP WHERE user_id = $1 AND save_slot = 'stats-ledger'",
+      [userId, JSON.stringify(merged)]
+    );
+    await client.query('COMMIT');
+    transactionStarted = false;
+    return res.json({ success: true, ledger: merged });
+  } catch (err) {
+    if (client && transactionStarted) {
+      try { await client.query('ROLLBACK'); } catch (_) { /* conservar el error original */ }
+    }
+    console.error('Error en /api/saves/match-ledger:', err.message);
+    return res.status(500).json({ error: 'No se pudieron fusionar las estadísticas.' });
+  } finally {
+    client?.release();
+  }
+});
+
 app.get('/api/saves/cloud-all', async (req, res) => {
   const auth = requireAuth(req, res);
   if (!auth) return;
