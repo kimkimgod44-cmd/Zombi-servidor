@@ -822,6 +822,9 @@ app.post('/api/saves/match-ledger', async (req, res) => {
       try { await client.query('ROLLBACK'); } catch (_) { /* conservar el error original */ }
     }
     console.error('Error en /api/saves/match-ledger:', err.message);
+    if (err instanceof RangeError) {
+      return res.status(413).json({ error: err.message || 'El registro combinado supera el tamaño permitido.' });
+    }
     return res.status(500).json({ error: 'No se pudieron fusionar las estadísticas.' });
   } finally {
     client?.release();
