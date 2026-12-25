@@ -322,13 +322,16 @@ async function sendWelcomeEmail(user) {
 // Registro con Gmail: crea la cuenta NO verificada y envía el correo
 app.post('/api/auth/register', async (req, res) => {
   const body = req.body || {};
+  const email = String(body.email || '').trim().toLowerCase();
   const handle = String(body.handle || '').trim();
   const nick = String(body.username || '').trim();
   const password = String(body.password || '');
   const NAME_OK = /^[A-Za-z0-9_.-]{3,16}$/;
-  if (!handle || !nick || !password) {
-    return res.status(400).json({ error: 'Faltan campos: User, Apodo y contraseña.' });
+  const EMAIL_OK = /^[a-z0-9._%+-]{6,64}@(gmail|googlemail)\\.com$/;
+  if (!email || !handle || !nick || !password) {
+    return res.status(400).json({ error: 'Faltan campos: Gmail, User, Apodo y contraseña.' });
   }
+  if (!EMAIL_OK.test(email)) return res.status(400).json({ error: 'Escribe un Gmail válido.' });
   if (!NAME_OK.test(handle)) {
     return res.status(400).json({ error: 'El User debe tener de 3 a 16 caracteres (letras, números, _ . -).' });
   }
@@ -339,15 +342,17 @@ app.post('/api/auth/register', async (req, res) => {
     return res.status(400).json({ error: 'La contraseña debe tener al menos 8 caracteres.' });
   }
   if (!requireDB(res)) return;
+  if (!MAIL_CONFIGURED) return res.status(503).json({ error: 'El servicio de correo no está configurado. No se puede verificar la cuenta ahora.' });
 
   try {
     const taken = await pool.query(
-      'SELECT handle, username FROM users WHERE lower(handle) = lower($1) OR lower(username) = lower($2) LIMIT 1',
-      [handle, nick]
+      'SELECT email, handle, username FROM users WHERE lower(email) = $1 OR lower(handle) = $2 OR lower(username) = $3 LIMIT 1',
+      [email, handle.toLowerCase(), nick.toLowerCase()]
     );
     if (taken.rows.length) {
       const t = taken.rows[0];
-      const what = t.handle && t.handle.toLowerCase() === handle.toLowerCase() ? 'Ese User ya está en uso.' : 'Ese Apodo ya está en uso.';
+      const what = t.email && t.email.toLowerCase() === email ? 'Ese Gmail ya está registrado.' :
+        t.handle && t.handle.toLowerCase() === handle.toLowerCase() ? 'Ese User ya está en uso.' : 'Ese Apodo ya está en uso.';
       return res.status(409).json({ error: what + ' Elige otro.' });
     }
 
@@ -359,8 +364,8 @@ app.post('/api/auth/register', async (req, res) => {
       try {
         const q = await pool.query(
           `INSERT INTO users (email, password_hash, username, verified, player_id, handle)
-           VALUES (NULL, $1, $2, true, $3, $4) RETURNING id, username, player_id, handle`,
-          [hash, nick, pid, handle]
+           VALUES ($1, $2, $3, false, $4, $5) RETURNING id, email, username, player_id, handle`,
+          [email, hash, nick, pid, handle]
         );
         user = q.rows[0];
       } catch (err) {
@@ -374,19 +379,19 @@ app.post('/api/auth/register', async (req, res) => {
     if (!user) return res.status(500).json({ error: 'No se pudo asignar un ID de jugador. Intenta de nuevo.' });
 
     try {
-      await pool.query(
-        `INSERT INTO mails (user_id, subject, gold) VALUES ($1, $2, $3)`,
-        [user.id, '🎁 Bienvenida a Dead Horizon', 50]
-      );
-    } catch (err) { /* el correo de bienvenida no es crítico */ }
+      await sendVerificationEmail(user);
+    } catch (mailError) {
+      console.error('No se pudo enviar la verificación:', mailError.message);
+      return res.status(503).json({ error: 'La cuenta se creó, pero no se pudo enviar el correo. Intenta iniciar sesión más tarde para reenviar la verificación.' });
+    }
 
-    const token = jwt.sign({ id: user.id, username: user.username, handle: user.handle }, JWT_SECRET, { expiresIn: '30d' });
     res.status(201).json({
       success: true,
-      token,
-      user: { id: user.id, username: user.username, handle: user.handle, playerId: user.player_id }
+      requiresVerification: true,
+      message: 'Cuenta creada. Revisa tu Gmail y verifica tu cuenta antes de iniciar sesión.'
     });
   } catch (err) {
+    console.error('Error registrando cuenta:', err.message);
     res.status(500).json({ error: 'Error al crear la cuenta.' });
   }
 });
@@ -434,6 +439,19 @@ app.post('/api/auth/login', async (req, res) => {
     }
     const match = await bcrypt.compare(password, user.password_hash);
     if (!match) return res.status(401).json({ error: 'User o contraseña incorrectos.' });
+
+    if (!user.verified) {
+      if (!user.email) return res.status(403).json({ error: 'La cuenta no tiene un correo de verificación asociado. Contacta con soporte.' });
+      const sentAt = user.verification_sent_at ? new Date(user.verification_sent_at).getTime() : 0;
+      if (Date.now() - sentAt >= RESEND_COOLDOWN_MS) {
+        try { await sendVerificationEmail(user); }
+        catch (mailError) {
+          console.error('No se pudo reenviar la verificación:', mailError.message);
+          return res.status(503).json({ error: 'No se pudo enviar el correo de verificación. Intenta más tarde.' });
+        }
+      }
+      return res.status(403).json({ error: 'Tu cuenta aún no está verificada. Revisa tu Gmail; si el correo no llega, intenta iniciar sesión de nuevo en un minuto.' });
+    }
 
     const token = jwt.sign({ id: user.id, email: user.email, username: user.username, handle: user.handle }, JWT_SECRET, { expiresIn: '30d' });
     res.json({ success: true, token, user: { id: user.id, email: user.email, username: user.username, handle: user.handle, playerId: user.player_id || null } });
