@@ -1307,6 +1307,7 @@ const clients = new Map();   // ws -> { id, username, room }
 const rooms = new Map();     // code -> { code, host, members: Set<ws>, spectators: Set<ws>, watchers: Set<ws>, started, createdAt }
 const MAX_SPECTATORS = 10;
 const MAX_ROOM = 8;
+const RECONNECT_GRACE_MS = 45_000;
 const globalHistory = []; // últimos 50 mensajes del chat global
 
 function roomCode() {
@@ -1334,9 +1335,16 @@ function broadcastRoom(room, data, exclude = null) {
 }
 
 function broadcastRoomUpdate(room) {
-  const names = roomMembers(room).map((p) => p.username);
-  const hostMe = roomMembers(room).find((p) => p.id === room.host);
-  broadcastRoom(room, { type: 'room_update', code: room.code, host: hostMe ? hostMe.username : '', players: names });
+  const members = roomMembers(room);
+  const names = members.map((p) => p.username);
+  const hostMe = members.find((p) => p.id === room.host && !p.disconnectedAt);
+  broadcastRoom(room, {
+    type: 'room_update', code: room.code,
+    host: hostMe ? hostMe.username : '',
+    hostId: hostMe ? hostMe.id : null,
+    players: names,
+    state: buildRoomSnapshot(room, clients)
+  });
 }
 
 function leaveRoom(ws) {
@@ -1346,6 +1354,7 @@ function leaveRoom(ws) {
   me.room = null;
   if (!room) return;
   room.members.delete(ws);
+  room.spectators.delete(ws);
   room.watchers.delete(ws);
   if (room.members.size === 0) {
     for (const w of Array.from(room.spectators)) {
@@ -1356,11 +1365,9 @@ function leaveRoom(ws) {
     room.spectators.clear();
     rooms.delete(room.code);
   } else {
+    room.revision = (Number(room.revision) || 0) + 1;
     updateZombieStream(room);
-    if (room.host === me.id) {
-      const next = clients.get(room.members.values().next().value);
-      room.host = next ? next.id : room.host;
-    }
+    room.host = electRoomHost(room, clients, room.host);
     broadcastRoom(room, { type: 'player_left', id: me.id });
     sendSpectators(room, { type: 'player_left', id: me.id });
     broadcastRoomUpdate(room);
@@ -1368,7 +1375,16 @@ function leaveRoom(ws) {
 }
 
 function roomPlayers(room) {
-  return roomMembers(room).map((p) => ({ id: p.id, username: p.username, x: p.x || 0, y: p.y || 0, z: p.z || 16, yaw: p.yaw || 0, action: 'idle', health: typeof p.health === 'number' ? p.health : 100 }));
+  return roomMembers(room).map((p) => ({
+    id: p.id, username: p.username,
+    x: Number.isFinite(p.x) ? p.x : 0,
+    y: Number.isFinite(p.y) ? p.y : 0,
+    z: Number.isFinite(p.z) ? p.z : 16,
+    yaw: Number.isFinite(p.yaw) ? p.yaw : 0,
+    action: 'idle',
+    health: typeof p.health === 'number' ? p.health : 100,
+    connected: !p.disconnectedAt
+  }));
 }
 
 // ---------- modo espectador ----------
@@ -1402,18 +1418,46 @@ function stopSpectating(ws, reason = 'stop', notify = true) {
 
 function joinRoom(ws, room) {
   const me = clients.get(ws);
+  if (!me || !room || rooms.get(room.code) !== room) return false;
+  // Repetir la entrada a la misma sala no debe borrar la sala si el jugador era el último miembro.
+  if (me.room === room.code && room.members.has(ws)) {
+    const players = roomPlayers(room);
+    const hostMe = roomMembers(room).find((p) => p.id === room.host);
+    const snapshot = buildRoomSnapshot(room, clients);
+    sendTo(ws, { type: 'room_joined', code: room.code, host: hostMe ? hostMe.username : me.username, hostId: room.host, players: players.map((p) => p.username), selfId: me.id, state: snapshot });
+    sendTo(ws, { type: 'init', selfId: me.id, players: players.filter((p) => p.id !== me.id), room: snapshot });
+    return true;
+  }
   leaveRoom(ws);
+  // Si la salida anterior cerró esta misma sala, nunca insertar en una referencia huérfana.
+  if (rooms.get(room.code) !== room) return false;
   room.members.add(ws);
   me.room = room.code;
+  me.roomJoinedAt = Date.now();
+  me.disconnectedAt = null;
+  if (!Number.isSafeInteger(room.revision)) room.revision = 0;
+  room.revision += 1;
   const players = roomPlayers(room);
   const hostMe = roomMembers(room).find((p) => p.id === room.host);
-  sendTo(ws, { type: 'room_joined', code: room.code, host: hostMe ? hostMe.username : me.username, players: players.map((p) => p.username), selfId: me.id });
-  sendTo(ws, { type: 'init', selfId: me.id, players: players.filter((p) => p.id !== me.id) });
-  const joinedPayload = { type: 'player_joined', player: { id: me.id, username: me.username, x: 0, y: 0, z: 16, yaw: 0, action: 'idle', health: 100 } };
+  const snapshot = buildRoomSnapshot(room, clients);
+  sendTo(ws, { type: 'room_joined', code: room.code, host: hostMe ? hostMe.username : me.username, hostId: room.host, players: players.map((p) => p.username), selfId: me.id, state: snapshot });
+  sendTo(ws, { type: 'init', selfId: me.id, players: players.filter((p) => p.id !== me.id), room: snapshot });
+  const joinedPayload = { type: 'player_joined', player: {
+    id: me.id, username: me.username,
+    x: Number.isFinite(me.x) ? me.x : 0,
+    y: Number.isFinite(me.y) ? me.y : 0,
+    z: Number.isFinite(me.z) ? me.z : 16,
+    yaw: Number.isFinite(me.yaw) ? me.yaw : 0,
+    action: 'idle',
+    health: Number.isFinite(me.health) ? Math.max(0, Math.min(100, me.health)) : 100,
+    seq: Number.isSafeInteger(me.stateSeq) ? me.stateSeq : 0,
+    connected: true
+  } };
   broadcastRoom(room, joinedPayload, ws);
   sendSpectators(room, joinedPayload);
   if (room.watchers.size > 0) sendTo(ws, { type: 'spec_stream', on: true });
   broadcastRoomUpdate(room);
+  return true;
 }
 
 wss.on('connection', (ws) => {
