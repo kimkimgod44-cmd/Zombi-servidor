@@ -784,8 +784,8 @@ app.post('/api/saves/match-ledger', async (req, res) => {
     await client.query('BEGIN');
     transactionStarted = true;
     const emptyLedger = JSON.stringify({ version: 1, legacy: {}, runs: {} });
-    await client.query(
-      "INSERT INTO cloud_saves (user_id, save_slot, save_data) VALUES ($1, 'stats-ledger', $2::jsonb) ON CONFLICT (user_id, save_slot) DO NOTHING",
+    const inserted = await client.query(
+      "INSERT INTO cloud_saves (user_id, save_slot, save_data) VALUES ($1, 'stats-ledger', $2::jsonb) ON CONFLICT (user_id, save_slot) DO NOTHING RETURNING user_id",
       [userId, emptyLedger]
     );
     const current = await client.query(
@@ -793,7 +793,23 @@ app.post('/api/saves/match-ledger', async (req, res) => {
       [userId]
     );
     if (!current.rows.length) throw new Error('No se pudo bloquear el registro de estadísticas.');
-    const merged = mergeMatchLedgers(normalizeMatchLedger(current.rows[0].save_data), incoming);
+    let currentLedger;
+    if (inserted.rowCount === 1) {
+      // Migración de lectura única: el agregado anterior se conserva como base,
+      // y a partir de aquí solo se suman registros de partidas identificadas.
+      const legacy = await client.query(
+        "SELECT save_data FROM cloud_saves WHERE user_id = $1 AND save_slot = 'stats' LIMIT 1",
+        [userId]
+      );
+      currentLedger = normalizeMatchLedger({
+        version: 1,
+        legacy: legacy.rows[0]?.save_data?.stats || {},
+        runs: {}
+      });
+    } else {
+      currentLedger = normalizeMatchLedger(current.rows[0].save_data);
+    }
+    const merged = mergeMatchLedgers(currentLedger, incoming);
     await client.query(
       "UPDATE cloud_saves SET save_data = $2::jsonb, updated_at = CURRENT_TIMESTAMP WHERE user_id = $1 AND save_slot = 'stats-ledger'",
       [userId, JSON.stringify(merged)]
