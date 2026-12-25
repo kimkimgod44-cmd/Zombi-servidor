@@ -9,6 +9,10 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const nodemailer = require('nodemailer');
 const { validateUsersSchema } = require('./db-schema-guard.cjs');
+const { resolveSocketIdentity } = require('./server-ws-auth.cjs');
+const { findUniqueSocketRecipient } = require('./server-ws-routing.cjs');
+const { checkRoomAdmission } = require('./server-ws-room.cjs');
+const { rebindDisconnectedSession, electRoomHost, buildRoomSnapshot } = require('./server-ws-session.cjs');
 require('dotenv').config();
 
 const app = express();
@@ -165,6 +169,21 @@ async function initDB() {
         status VARCHAR(12) DEFAULT 'enviada',
         created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
       );
+      ALTER TABLE friend_requests ADD COLUMN IF NOT EXISTS from_user_id INTEGER REFERENCES users(id) ON DELETE CASCADE;
+      ALTER TABLE friend_requests ADD COLUMN IF NOT EXISTS to_user_id INTEGER REFERENCES users(id) ON DELETE CASCADE;
+      -- Backfill only when a legacy username identifies exactly one account.
+      UPDATE friend_requests fr SET from_user_id = u.id
+      FROM users u
+      WHERE fr.from_user_id IS NULL
+        AND lower(fr.from_name) = lower(u.username)
+        AND (SELECT COUNT(*) FROM users x WHERE lower(x.username) = lower(fr.from_name)) = 1;
+      UPDATE friend_requests fr SET to_user_id = u.id
+      FROM users u
+      WHERE fr.to_user_id IS NULL
+        AND lower(fr.to_name) = lower(u.username)
+        AND (SELECT COUNT(*) FROM users x WHERE lower(x.username) = lower(fr.to_name)) = 1;
+      CREATE INDEX IF NOT EXISTS friend_requests_from_user_idx ON friend_requests (from_user_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS friend_requests_to_user_idx ON friend_requests (to_user_id, created_at DESC);
       ALTER TABLE users ADD COLUMN IF NOT EXISTS coins INTEGER DEFAULT 350;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS banner_id VARCHAR(20) DEFAULT 'default';
       ALTER TABLE users ADD COLUMN IF NOT EXISTS daily_claim DATE;
