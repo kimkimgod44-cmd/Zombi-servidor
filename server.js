@@ -14,6 +14,7 @@ const { resolveSocketIdentity } = require('./server-ws-auth.cjs');
 const { findUniqueSocketRecipient } = require('./server-ws-routing.cjs');
 const { checkRoomAdmission } = require('./server-ws-room.cjs');
 const { rebindDisconnectedSession, electRoomHost, buildRoomSnapshot } = require('./server-ws-session.cjs');
+const { acceptHostZombieSnapshot } = require('./server-ws-zombies.cjs');
 const { removeFriendRelation } = require('./server-friend-relations.cjs');
 require('dotenv').config();
 
@@ -1657,7 +1658,7 @@ wss.on('connection', (ws) => {
     }
 
     if (msg.type === 'room_create') {
-      const room = { code: roomCode(), host: me.id, members: new Set(), spectators: new Set(), watchers: new Set(), started: false, revision: 1, createdAt: Date.now() };
+      const room = { code: roomCode(), host: me.id, members: new Set(), spectators: new Set(), watchers: new Set(), started: false, revision: 1, zombies: [], zombieSeq: 0, zombieUpdatedAt: 0, createdAt: Date.now() };
       rooms.set(room.code, room);
       joinRoom(ws, room);
       return;
@@ -1751,6 +1752,17 @@ wss.on('connection', (ws) => {
 
     const room = me.room ? rooms.get(me.room) : null;
     if (!room) return; // sin sala no hay sincronización
+
+    // Solo el anfitrión puede publicar el estado autoritativo de infectados.
+    // El servidor valida y conserva la última instantánea para entradas y reconexiones.
+    if (msg.type === 'zombie_state') {
+      const accepted = acceptHostZombieSnapshot(room, me.id, msg.z, Date.now());
+      if (!accepted) return;
+      broadcastRoom(room, {
+        type: 'zombie_state', hostId: me.id, seq: accepted.seq, z: accepted.zombies
+      }, ws);
+      return;
+    }
 
     // Un jugador caído pide ver los infectados del compañero al que observa
     if (msg.type === 'spec_watch') {
