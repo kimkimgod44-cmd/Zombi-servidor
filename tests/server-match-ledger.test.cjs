@@ -68,6 +68,16 @@ test('rejects unsafe or out-of-range timestamps', () => {
   })));
 });
 
+test('enforces the UTF-8 serialized size limit for non-ASCII event IDs', () => {
+  const runs = {};
+  for (let r = 0; r < 4; r++) {
+    const runId = `utf8-${r}`;
+    const deathIds = Array.from({ length: 1000 }, (_, i) => `☃${r}-${i}-${'🧟'.repeat(70)}`);
+    runs[runId] = { runId, deathIds };
+  }
+  assert.throws(() => normalizeMatchLedger({ version: 1, legacy: {}, runs }), /tamaño permitido/);
+});
+
 test('legacy totals are retained as a non-additive baseline', () => {
   const merged = mergeMatchLedgers(ledger({}, { kills: 20 }), ledger({}, { kills: 18 }));
   assert.equal(merged.legacy.kills, 20);
