@@ -30,7 +30,9 @@ function buildRoomSnapshot(room, clients) {
     hostId: room.host,
     started: room.started === true,
     revision: Number.isSafeInteger(room.revision) ? room.revision : 0,
-    players
+    players,
+    zombies: Array.isArray(room.zombies) ? room.zombies : [],
+    zombieSeq: Number.isSafeInteger(room.zombieSeq) ? room.zombieSeq : 0
   };
 }
 
