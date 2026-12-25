@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [fix/account-isolation-and-stats]
+    branches: [fix/account-isolation-and-stats, 'feat/**']
 
 jobs:
   syntax:
