@@ -1,9 +1,7 @@
 const LIMITS = Object.freeze({ kills: 1_000_000_000, wave_reached: 1_000_000, survived_time: 1_000_000_000 });
 
-export function validateLeaderboardSubmission(input) {
-  if (!input || typeof input !== 'object' || Array.isArray(input)) {
-    return { ok: false, error: 'Datos de ranking no válidos.' };
-  }
+function validateLeaderboardSubmission(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return { ok: false, error: 'Datos de ranking no válidos.' };
   const values = {};
   for (const [key, fallback] of [['kills', 0], ['wave_reached', 1], ['survived_time', 0]]) {
     const raw = input[key] === undefined || input[key] === null || input[key] === '' ? fallback : input[key];
@@ -16,19 +14,15 @@ export function validateLeaderboardSubmission(input) {
   return { ok: true, values };
 }
 
-export function validateCloudSave(input) {
-  if (!input || typeof input !== 'object' || Array.isArray(input)) {
-    return { ok: false, error: 'El guardado debe ser un objeto válido.' };
-  }
+function validateCloudSave(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return { ok: false, error: 'El guardado debe ser un objeto válido.' };
   const slot = input.slot === undefined || input.slot === null || input.slot === '' ? 'slot_1' : input.slot;
-  if (typeof slot !== 'string' || slot.length > 50 || !/^[a-zA-Z0-9_-]+$/.test(slot)) {
-    return { ok: false, error: 'El espacio de guardado no es válido.' };
-  }
+  if (typeof slot !== 'string' || slot.length > 50 || !/^[a-zA-Z0-9_-]+$/.test(slot)) return { ok: false, error: 'El espacio de guardado no es válido.' };
+  if (!input.saveData || typeof input.saveData !== 'object' || Array.isArray(input.saveData)) return { ok: false, error: 'Faltan datos de guardado válidos.' };
   let serialized;
   try { serialized = JSON.stringify(input.saveData); } catch (e) { return { ok: false, error: 'El guardado no se puede procesar.' }; }
-  if (!input.saveData || typeof input.saveData !== 'object' || Array.isArray(input.saveData)) {
-    return { ok: false, error: 'Faltan datos de guardado válidos.' };
-  }
   if (serialized.length > 1_000_000) return { ok: false, error: 'El guardado supera el tamaño permitido.' };
   return { ok: true, slot, serialized };
 }
+
+module.exports = { validateLeaderboardSubmission, validateCloudSave };
