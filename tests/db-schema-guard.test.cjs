@@ -7,7 +7,7 @@ test('accepts the account schema expected by the API', () => {
   assert.deepEqual(result, { compatible: true, missing: [] });
 });
 
-test('detects the legacy Neon users table without changing it', () => {
+test('detects a legacy users table if it is ever placed in the application schema', () => {
   const result = validateUsersSchema(['name_lc', 'name', 'salt', 'hash', 'token', 'kills']);
   assert.equal(result.compatible, false);
   assert.deepEqual(result.missing, ['id', 'email', 'password_hash', 'username']);
