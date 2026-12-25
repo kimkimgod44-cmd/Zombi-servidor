@@ -915,17 +915,27 @@ app.post('/api/clans', async (req, res) => {
   const desc = String(b.desc || '').trim().slice(0, 160);
   if (!CLAN_KEYS_OK.test(name)) return res.status(400).json({ error: 'El nombre del clan debe tener de 3 a 40 caracteres.' });
   if (!CLAN_TAG_OK.test(tag)) return res.status(400).json({ error: 'La etiqueta debe tener de 2 a 6 letras o números.' });
+  let client;
   try {
-    const inClan = await pool.query('SELECT 1 FROM clan_members WHERE user_id = $1', [auth.id]);
-    if (inClan.rows.length) return res.status(409).json({ error: 'Ya perteneces a un clan. Sal de él primero.' });
-    const c = await pool.query(
+    client = await pool.connect();
+    await client.query('BEGIN');
+    const inClan = await client.query('SELECT 1 FROM clan_members WHERE user_id = $1', [auth.id]);
+    if (inClan.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Ya perteneces a un clan. Sal de él primero.' });
+    }
+    const c = await client.query(
       'INSERT INTO clans (name, tag, leader_id, description) VALUES ($1, $2, $3, $4) RETURNING id',
       [name, tag, auth.id, desc]
     );
-    await pool.query('INSERT INTO clan_members (user_id, clan_id) VALUES ($1, $2)', [auth.id, c.rows[0].id]);
-    res.status(201).json({ success: true, id: c.rows[0].id });
+    await client.query('INSERT INTO clan_members (user_id, clan_id) VALUES ($1, $2)', [auth.id, c.rows[0].id]);
+    await client.query('COMMIT');
+    return res.status(201).json({ success: true, id: c.rows[0].id });
   } catch (err) {
-    res.status(err.code === '23505' ? 409 : 500).json({ error: err.code === '23505' ? 'Ese nombre o etiqueta ya existe.' : 'No se pudo crear el clan.' });
+    if (client) { try { await client.query('ROLLBACK'); } catch (_) {} }
+    return res.status(err.code === '23505' ? 409 : 500).json({ error: err.code === '23505' ? 'Ese nombre, etiqueta o membresía ya existe.' : 'No se pudo crear el clan.' });
+  } finally {
+    if (client) client.release();
   }
 });
 
@@ -934,21 +944,35 @@ app.post('/api/clans/join', async (req, res) => {
   if (!auth) return;
   if (!requireDB(res)) return;
   const clanId = Number((req.body || {}).clanId);
-  if (!Number.isInteger(clanId)) return res.status(400).json({ error: 'Clan no válido.' });
+  if (!Number.isSafeInteger(clanId) || clanId <= 0) return res.status(400).json({ error: 'Clan no válido.' });
+  let client;
   try {
-    const inClan = await pool.query('SELECT 1 FROM clan_members WHERE user_id = $1', [auth.id]);
-    if (inClan.rows.length) return res.status(409).json({ error: 'Ya perteneces a un clan.' });
-    const r = await pool.query(
-      `INSERT INTO clan_members (user_id, clan_id)
-       SELECT $1, c.id FROM clans c
-       WHERE c.id = $2 AND (SELECT COUNT(*) FROM clan_members m WHERE m.clan_id = c.id) < c.max_members
-       RETURNING clan_id`,
-      [auth.id, clanId]
-    );
-    if (!r.rows.length) return res.status(409).json({ error: 'El clan no existe o está lleno.' });
-    res.json({ success: true, clanId });
+    client = await pool.connect();
+    await client.query('BEGIN');
+    // Bloquear la fila del clan serializa las entradas y evita superar max_members.
+    const clan = await client.query('SELECT id, max_members FROM clans WHERE id = $1 FOR UPDATE', [clanId]);
+    if (!clan.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'El clan no existe.' });
+    }
+    const inClan = await client.query('SELECT 1 FROM clan_members WHERE user_id = $1', [auth.id]);
+    if (inClan.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Ya perteneces a un clan.' });
+    }
+    const count = await client.query('SELECT COUNT(*)::int AS total FROM clan_members WHERE clan_id = $1', [clanId]);
+    if (count.rows[0].total >= clan.rows[0].max_members) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'El clan está lleno.' });
+    }
+    await client.query('INSERT INTO clan_members (user_id, clan_id) VALUES ($1, $2)', [auth.id, clanId]);
+    await client.query('COMMIT');
+    return res.json({ success: true, clanId });
   } catch (err) {
-    res.status(500).json({ error: 'No se pudo unir al clan.' });
+    if (client) { try { await client.query('ROLLBACK'); } catch (_) {} }
+    return res.status(err.code === '23505' ? 409 : 500).json({ error: err.code === '23505' ? 'Ya perteneces a un clan.' : 'No se pudo unir al clan.' });
+  } finally {
+    if (client) client.release();
   }
 });
 
@@ -956,14 +980,27 @@ app.post('/api/clans/leave', async (req, res) => {
   const auth = requireAuth(req, res);
   if (!auth) return;
   if (!requireDB(res)) return;
+  let client;
   try {
-    const r = await pool.query('DELETE FROM clan_members WHERE user_id = $1 RETURNING clan_id', [auth.id]);
-    if (!r.rows.length) return res.status(404).json({ error: 'No perteneces a ningún clan.' });
-    // si el clan quedó vacío, se borra
-    await pool.query('DELETE FROM clans c WHERE c.id = $1 AND NOT EXISTS (SELECT 1 FROM clan_members m WHERE m.clan_id = c.id)', [r.rows[0].clan_id]);
-    res.json({ success: true });
+    client = await pool.connect();
+    await client.query('BEGIN');
+    const r = await client.query('DELETE FROM clan_members WHERE user_id = $1 RETURNING clan_id', [auth.id]);
+    if (!r.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'No perteneces a ningún clan.' });
+    }
+    // La limpieza ocurre dentro de la misma transacción que la salida.
+    await client.query(
+      'DELETE FROM clans c WHERE c.id = $1 AND NOT EXISTS (SELECT 1 FROM clan_members m WHERE m.clan_id = c.id)',
+      [r.rows[0].clan_id]
+    );
+    await client.query('COMMIT');
+    return res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: 'No se pudo salir del clan.' });
+    if (client) { try { await client.query('ROLLBACK'); } catch (_) {} }
+    return res.status(500).json({ error: 'No se pudo salir del clan.' });
+  } finally {
+    if (client) client.release();
   }
 });
 
