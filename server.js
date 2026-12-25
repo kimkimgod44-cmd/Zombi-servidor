@@ -327,7 +327,7 @@ app.post('/api/auth/register', async (req, res) => {
   const nick = String(body.username || '').trim();
   const password = String(body.password || '');
   const NAME_OK = /^[A-Za-z0-9_.-]{3,16}$/;
-  const EMAIL_OK = /^[a-z0-9._%+-]{6,64}@(gmail|googlemail)\\.com$/;
+  const EMAIL_OK = /^[a-z0-9._%+-]{6,64}@(gmail|googlemail)\.com$/;
   if (!email || !handle || !nick || !password) {
     return res.status(400).json({ error: 'Faltan campos: Gmail, User, Apodo y contraseña.' });
   }
