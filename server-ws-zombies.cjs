@@ -4,7 +4,7 @@ const MAX_ZOMBIES = 40;
 const MAX_ID_LENGTH = 80;
 const MAX_COORD = 100000;
 const MAX_HEALTH = 1000;
-const ALLOWED_TYPES = new Set([0, 1, 2, 3]);
+const ALLOWED_TYPES = new Set([0, 1, 2, 3, 4]);
 
 function sanitizeZombieSnapshot(input) {
   if (!Array.isArray(input)) return null;
