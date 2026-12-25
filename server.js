@@ -9,6 +9,7 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const nodemailer = require('nodemailer');
 const { validateUsersSchema } = require('./db-schema-guard.cjs');
+const { createDatabaseConfig } = require('./server-db-config.cjs');
 const { resolveSocketIdentity } = require('./server-ws-auth.cjs');
 const { findUniqueSocketRecipient } = require('./server-ws-routing.cjs');
 const { checkRoomAdmission } = require('./server-ws-room.cjs');
@@ -36,13 +37,8 @@ app.use(express.json({ limit: '5mb' })); // las partidas guardadas pueden pesar 
 // ========================================================
 // 1. BASE DE DATOS GLOBAL: NEON POSTGRESQL (Tablas y Rankings)
 // ========================================================
-const APP_DB_SCHEMA = 'dead_horizon_app';
-const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  ssl: process.env.DATABASE_URL ? { rejectUnauthorized: false } : false,
-  // Mantiene las tablas nuevas separadas del esquema público heredado.
-  options: `-c search_path=${APP_DB_SCHEMA},public`
-});
+const APP_DB_SCHEMA = process.env.DB_SCHEMA || 'dead_horizon_app';
+const pool = new Pool(createDatabaseConfig(process.env.DATABASE_URL, APP_DB_SCHEMA));
 
 // La API no debe escribir en una tabla users de otro formato.
 let dbReady = false;
