@@ -16,5 +16,7 @@ jobs:
           node-version: 22
       - name: Run database and server input guard tests
         run: node --test tests/*.test.cjs
+      - name: Check JWT guard syntax
+        run: node --check jwt-secret-guard.cjs
       - name: Check backend syntax
         run: node --check server.js
