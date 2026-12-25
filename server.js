@@ -1351,6 +1351,7 @@ wss.on('connection', (ws) => {
     try { msg = JSON.parse(message); } catch (e) { return; }
     const me = clients.get(ws);
     if (!me) return;
+    if (!me.joined && msg.type !== 'join' && msg.type !== 'ping') return;
 
     if (msg.type === 'join') {
       // Una conexión solo puede fijar su identidad una vez.
