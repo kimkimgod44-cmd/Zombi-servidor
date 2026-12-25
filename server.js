@@ -1461,6 +1461,8 @@ function joinRoom(ws, room) {
 }
 
 wss.on('connection', (ws) => {
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
   const id = 'p_' + crypto.randomBytes(4).toString('hex');
   clients.set(ws, { id, username: 'Superviviente', room: null, friends: new Set(), x: 0, y: 0, z: 16, yaw: 0 });
   sendTo(ws, { type: 'init', selfId: id, players: [] });
@@ -1478,12 +1480,20 @@ wss.on('connection', (ws) => {
       const suppliedToken = String(msg.token || '').trim();
       if (suppliedToken) {
         try {
-          const payload = jwt.verify(suppliedToken, JWT_SECRET);
-          const accountId = Number(payload.id);
-          const accountName = String(payload.username || '').trim();
-          if (!Number.isSafeInteger(accountId) || accountId <= 0 || !accountName) throw new Error('Invalid account identity');
-          me.accountId = accountId;
-          me.username = accountName.slice(0, 40);
+          if (!dbReady) throw new Error('Database unavailable');
+          const identity = await resolveSocketIdentity(suppliedToken, {
+            verify: (token) => jwt.verify(token, JWT_SECRET),
+            findUser: async (accountId) => {
+              const result = await pool.query(
+                'SELECT id, username FROM users WHERE id = $1 LIMIT 1',
+                [accountId]
+              );
+              return result.rows[0] || null;
+            }
+          });
+          if (clients.get(ws) !== me || ws.readyState !== WebSocket.OPEN) return;
+          me.accountId = identity.accountId;
+          me.username = identity.username;
           me.authenticated = true;
         } catch (e) {
           sendTo(ws, { type: 'auth_error', error: 'Sesión no válida. Vuelve a iniciar sesión.' });
@@ -1496,8 +1506,21 @@ wss.on('connection', (ws) => {
         me.authenticated = false;
       }
       me.joined = true;
-      me.avatar = String(msg.avatar || '').slice(0, 16);
+      me.avatar = String(msg.avatar || me.avatar || '').slice(0, 16);
+      const resumed = me.authenticated
+        ? rebindDisconnectedSession({ socket: ws, client: me, clients, rooms, now: Date.now() })
+        : null;
       sendTo(ws, { type: 'global_history', messages: globalHistory });
+      if (resumed && resumed.room) {
+        const room = resumed.room;
+        const snapshot = buildRoomSnapshot(room, clients);
+        const players = roomPlayers(room);
+        const hostMe = roomMembers(room).find((p) => p.id === room.host && !p.disconnectedAt);
+        sendTo(ws, { type: 'room_joined', code: room.code, host: hostMe ? hostMe.username : '', hostId: room.host, players: players.map((p) => p.username), selfId: me.id, resumed: true, state: snapshot });
+        sendTo(ws, { type: 'init', selfId: me.id, players: players.filter((p) => p.id !== me.id), room: snapshot });
+        broadcastRoom(room, { type: 'player_reconnected', id: me.id, username: me.username, state: snapshot }, ws);
+        broadcastRoomUpdate(room);
+      }
       return;
     }
 
@@ -1594,7 +1617,7 @@ wss.on('connection', (ws) => {
     }
 
     if (msg.type === 'room_create') {
-      const room = { code: roomCode(), host: me.id, members: new Set(), spectators: new Set(), watchers: new Set(), started: false, createdAt: Date.now() };
+      const room = { code: roomCode(), host: me.id, members: new Set(), spectators: new Set(), watchers: new Set(), started: false, revision: 1, createdAt: Date.now() };
       rooms.set(room.code, room);
       joinRoom(ws, room);
       return;
@@ -1604,8 +1627,16 @@ wss.on('connection', (ws) => {
       const code = String(msg.code || '').trim().toUpperCase();
       const room = rooms.get(code);
       if (!room) return sendTo(ws, { type: 'room_error', error: 'Esa sala no existe o ya se cerró.' });
-      if (room.members.size >= MAX_ROOM) return sendTo(ws, { type: 'room_error', error: 'La sala está llena.' });
-      joinRoom(ws, room);
+      const admission = checkRoomAdmission(
+        Array.from(room.members, (memberWs) => [memberWs, clients.get(memberWs)]),
+        { socket: ws, accountId: me.accountId, authenticated: me.authenticated },
+        MAX_ROOM
+      );
+      if (admission.reason === 'duplicate_account') {
+        return sendTo(ws, { type: 'room_error', error: 'Esta cuenta ya tiene una sesión dentro de esa sala.' });
+      }
+      if (admission.reason === 'full') return sendTo(ws, { type: 'room_error', error: 'La sala está llena.' });
+      if (!joinRoom(ws, room)) return sendTo(ws, { type: 'room_error', error: 'La sala cambió mientras intentabas entrar. Actualiza la lista.' });
       return;
     }
 
@@ -1645,10 +1676,10 @@ wss.on('connection', (ws) => {
         const friendship = await pool.query(
           `SELECT 1 FROM friend_requests
            WHERE status = 'aceptada'
-             AND ((lower(from_name) = lower($1) AND lower(to_name) = lower($2))
-               OR (lower(from_name) = lower($2) AND lower(to_name) = lower($1)))
+             AND ((from_user_id = $1 AND to_user_id = $2)
+               OR (from_user_id = $2 AND to_user_id = $1))
            LIMIT 1`,
-          [target.username, me.username]
+          [target.accountId, me.accountId]
         );
         if (!friendship.rows.length) {
           return sendTo(ws, { type: 'spectate_error', error: 'Solo puedes ver partidas de jugadores que sean tus amigos.' });
@@ -1694,8 +1725,13 @@ wss.on('connection', (ws) => {
 
     // Iniciar partida: avisa a todos los de la sala (aunque sea un solo jugador)
     if (msg.type === 'room_start') {
+      if (room.host !== me.id || me.disconnectedAt) {
+        return sendTo(ws, { type: 'room_error', error: 'Solo el anfitrión actual puede iniciar la partida.' });
+      }
       room.started = true;
-      broadcastRoom(room, { type: 'room_started', code: room.code, by: me.username, members: roomMembers(room).map((p) => p.username) });
+      room.revision = (Number(room.revision) || 0) + 1;
+      const state = buildRoomSnapshot(room, clients);
+      broadcastRoom(room, { type: 'room_started', code: room.code, by: me.username, members: roomMembers(room).map((p) => p.username), state });
       return;
     }
 
@@ -1703,9 +1739,10 @@ wss.on('connection', (ws) => {
       const coords = [msg.x, msg.y, msg.z, msg.yaw];
       if (!coords.every((v) => typeof v === 'number' && Number.isFinite(v) && Math.abs(v) <= 100000)) return;
       me.x = msg.x; me.y = msg.y; me.z = msg.z; me.yaw = msg.yaw;
+      me.stateSeq = Number.isSafeInteger(me.stateSeq) ? me.stateSeq + 1 : 1;
       if (typeof msg.health === 'number' && Number.isFinite(msg.health)) me.health = Math.max(0, Math.min(100, msg.health));
       const action = typeof msg.action === 'string' ? msg.action.slice(0, 24) : 'idle';
-      const movedPayload = { type: 'player_moved', id: me.id, x: me.x, y: me.y, z: me.z, yaw: me.yaw, action, health: me.health };
+      const movedPayload = { type: 'player_moved', id: me.id, seq: me.stateSeq, x: me.x, y: me.y, z: me.z, yaw: me.yaw, action, health: me.health };
       broadcastRoom(room, movedPayload, ws);
       sendSpectators(room, movedPayload);
       return;
@@ -1760,13 +1797,13 @@ wss.on('connection', (ws) => {
       const vroom = me.room ? rooms.get(me.room) : null;
       if (!vroom) return;
       if (JSON.stringify(msg.data || {}).length > 8000) return;
-      const to = String(msg.to || '');
-      for (const w of vroom.members) {
-        const c = clients.get(w);
-        if (c && c.username === to && w !== ws && w.readyState === WebSocket.OPEN) {
-          w.send(JSON.stringify({ type: 'rtc_signal', from: me.username, data: msg.data }));
-        }
-      }
+      const recipient = findUniqueSocketRecipient(
+        Array.from(vroom.members, (w) => [w, clients.get(w)]),
+        { sender: ws, targetId: String(msg.toId || ''), targetUsername: String(msg.to || ''), openState: WebSocket.OPEN }
+      );
+      if (!recipient) return;
+      const [targetWs] = recipient;
+      sendTo(targetWs, { type: 'rtc_signal', from: me.username, fromId: me.id, data: msg.data });
       return;
     }
 
@@ -1804,7 +1841,26 @@ wss.on('connection', (ws) => {
   });
 
   ws.on('close', () => {
+    const disconnected = clients.get(ws);
     stopSpectating(ws, 'close', false);
+    if (disconnected && disconnected.authenticated && disconnected.room) {
+      const room = rooms.get(disconnected.room);
+      if (room && room.members.has(ws)) {
+        disconnected.disconnectedAt = Date.now();
+        room.watchers.delete(ws);
+        disconnected.reconnectTimer = setTimeout(() => {
+          if (clients.get(ws) !== disconnected || !disconnected.disconnectedAt) return;
+          leaveRoom(ws);
+          clients.delete(ws);
+        }, RECONNECT_GRACE_MS);
+        disconnected.reconnectTimer.unref?.();
+        room.host = electRoomHost(room, clients, room.host);
+        room.revision = (Number(room.revision) || 0) + 1;
+        broadcastRoom(room, { type: 'player_disconnected', id: disconnected.id, username: disconnected.username, reconnectWindowMs: RECONNECT_GRACE_MS });
+        broadcastRoomUpdate(room);
+        return;
+      }
+    }
     leaveRoom(ws);
     clients.delete(ws);
   });
