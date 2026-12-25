@@ -15,10 +15,9 @@ const app = express();
 const server = http.createServer(app);
 const port = process.env.PORT || 10000;
 
-if (!process.env.JWT_SECRET) {
-  console.warn('AVISO: JWT_SECRET no configurado. Define una clave propia en Render.');
-}
-const JWT_SECRET = process.env.JWT_SECRET || 'dead_horizon_jwt_default_secret_key_2026';
+const { requireJwtSecret } = require('./jwt-secret-guard.cjs');
+// Fallar al arrancar si falta la clave: nunca firmar sesiones con un secreto público.
+const JWT_SECRET = requireJwtSecret(process.env.JWT_SECRET);
 
 // URL pública de este servidor (Render) y URL del juego (para volver tras verificar)
 const APP_URL = (process.env.APP_URL || `http://localhost:${port}`).replace(/\/$/, '');
