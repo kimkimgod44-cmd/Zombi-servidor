@@ -4,7 +4,8 @@
   "description": "Servidor Multijugador y API para Dead Horizon",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node server-ws-zombies.test.cjs"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
