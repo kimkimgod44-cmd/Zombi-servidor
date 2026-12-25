@@ -11,16 +11,15 @@ function sanitizeZombieSnapshot(input) {
   const clean = [];
   const ids = new Set();
   for (const row of input.slice(0, MAX_ZOMBIES)) {
-    if (!Array.isArray(row) || row.length < 8) return null;
-    const [type, distance, x, y, z, yaw, rawId, health] = row;
+    if (!Array.isArray(row) || row.length !== 7) return null;
+    const [type, x, y, z, yaw, rawId, health] = row;
     if (!Number.isInteger(type) || !ALLOWED_TYPES.has(type)) return null;
-    if (![distance, x, y, z, yaw, health].every(Number.isFinite)) return null;
+    if (![x, y, z, yaw, health].every(Number.isFinite)) return null;
     if (Math.abs(x) > MAX_COORD || Math.abs(y) > MAX_COORD || Math.abs(z) > MAX_COORD ||
-        Math.abs(yaw) > Math.PI * 100 || distance < 0 || distance > MAX_COORD ||
-        health < 0 || health > MAX_HEALTH) return null;
+        Math.abs(yaw) > Math.PI * 100 || health < 0 || health > MAX_HEALTH) return null;
     if (typeof rawId !== 'string' || !rawId || rawId.length > MAX_ID_LENGTH || ids.has(rawId)) return null;
     ids.add(rawId);
-    clean.push([type, distance, x, y, z, yaw, rawId, health]);
+    clean.push([type, x, y, z, yaw, rawId, health]);
   }
   return clean;
 }
