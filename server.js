@@ -873,16 +873,6 @@ app.post('/api/shop/buy', async (req, res) => {
   try {
     client = await pool.connect();
     await client.query('BEGIN');
-    const sender = await client.query('SELECT username FROM users WHERE id = $1 LIMIT 1', [auth.id]);
-    if (!sender.rows.length) {
-      await client.query('ROLLBACK');
-      return res.status(401).json({ error: 'La cuenta ya no está disponible.' });
-    }
-    const requesterName = String(sender.rows[0].username || '').trim();
-    if (!requesterName) {
-      await client.query('ROLLBACK');
-      return res.status(401).json({ error: 'La cuenta no tiene un nombre válido.' });
-    }
     // Serializa compras de la misma cuenta para impedir doble cobro por solicitudes simultáneas.
     const account = await client.query('SELECT coins FROM users WHERE id = $1 FOR UPDATE', [auth.id]);
     if (!account.rows.length) {
@@ -965,6 +955,16 @@ app.post('/api/friends/request', async (req, res) => {
   try {
     client = await pool.connect();
     await client.query('BEGIN');
+    const sender = await client.query('SELECT username FROM users WHERE id = $1 LIMIT 1', [auth.id]);
+    if (!sender.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(401).json({ error: 'La cuenta ya no está disponible.' });
+    }
+    const requesterName = String(sender.rows[0].username || '').trim();
+    if (!requesterName) {
+      await client.query('ROLLBACK');
+      return res.status(401).json({ error: 'La cuenta no tiene un nombre válido.' });
+    }
     const recipient = await client.query(
       'SELECT id, username FROM users WHERE lower(username) = lower($1) ORDER BY id LIMIT 2',
       [to]
