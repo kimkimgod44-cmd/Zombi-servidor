@@ -591,10 +591,14 @@ app.post('/api/leaderboard/submit', async (req, res) => {
       VALUES ($1, $2, $3, $4, $5)
       ON CONFLICT (user_id) DO UPDATE SET
         username = EXCLUDED.username,
-        kills = GREATEST(global_leaderboard.kills, EXCLUDED.kills),
-        wave_reached = GREATEST(global_leaderboard.wave_reached, EXCLUDED.wave_reached),
-        survived_time = GREATEST(global_leaderboard.survived_time, EXCLUDED.survived_time),
+        kills = EXCLUDED.kills,
+        wave_reached = EXCLUDED.wave_reached,
+        survived_time = EXCLUDED.survived_time,
         updated_at = CURRENT_TIMESTAMP
+      WHERE
+        (EXCLUDED.kills, EXCLUDED.wave_reached, EXCLUDED.survived_time)
+        >
+        (global_leaderboard.kills, global_leaderboard.wave_reached, global_leaderboard.survived_time)
     `, [auth.id, auth.username, kills, wave_reached, survived_time]);
     res.json({ success: true });
   } catch (err) {
