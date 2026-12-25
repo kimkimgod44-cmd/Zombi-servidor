@@ -31,6 +31,14 @@ test('merge is commutative and associative', () => {
   assert.deepEqual(mergeMatchLedgers(mergeMatchLedgers(a, b), c), mergeMatchLedgers(a, mergeMatchLedgers(b, c)));
 });
 
+test('a newer streak event can reset the current victory streak', () => {
+  const older = { ...ledger({}, { victoryStreak: 4 }), streakUpdatedAt: 100, streakEventId: 'run-a:victory' };
+  const newer = { ...ledger({}, { victoryStreak: 0 }), streakUpdatedAt: 200, streakEventId: 'run-b:death' };
+  const merged = mergeMatchLedgers(older, newer);
+  assert.equal(merged.legacy.victoryStreak, 0);
+  assert.equal(merged.streakEventId, 'run-b:death');
+});
+
 test('legacy totals are retained as a non-additive baseline', () => {
   const merged = mergeMatchLedgers(ledger({}, { kills: 20 }), ledger({}, { kills: 18 }));
   assert.equal(merged.legacy.kills, 20);
