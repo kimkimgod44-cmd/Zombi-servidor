@@ -1904,8 +1904,30 @@ wss.on('connection', (ws) => {
       return;
     }
 
-    // Mensajes de equipo (multijugador extendido): se reenvían a la sala
-    if (['ammo_gift','beacon_flare','heal_gift','radar_ping','tactical_ping','team_emote','vehicle_horn','zombie_eliminated'].includes(msg.type)) {
+    // Regalos de inventario: solo el destinatario de esta misma sala los recibe.
+    if (msg.type === 'ammo_gift' || msg.type === 'heal_gift') {
+      const targetId = typeof msg.targetId === 'string' ? msg.targetId.slice(0, 80) : '';
+      const targetWs = Array.from(room.members).find((memberWs) => {
+        const member = clients.get(memberWs);
+        return member && member.id === targetId && !member.disconnectedAt;
+      });
+      if (!targetWs || targetWs === ws) return;
+      if (msg.type === 'ammo_gift') {
+        const ammoType = ['ammo_pistol', 'ammo_rifle'].includes(msg.ammoType) ? msg.ammoType : null;
+        const qty = Number(msg.qty);
+        const allowedQty = ammoType === 'ammo_pistol' ? 8 : ammoType === 'ammo_rifle' ? 15 : 0;
+        if (!ammoType || qty !== allowedQty) return;
+        sendTo(targetWs, { type: 'ammo_gift', id: me.id, from: me.username, ammoType, qty });
+      } else {
+        const hp = Number(msg.hp);
+        if (hp !== 30 && hp !== 65) return;
+        sendTo(targetWs, { type: 'heal_gift', id: me.id, from: me.username, hp });
+      }
+      return;
+    }
+
+    // Avisos visuales y tácticos: se reenvían al resto de la sala.
+    if (['beacon_flare','radar_ping','tactical_ping','team_emote','vehicle_horn','zombie_eliminated'].includes(msg.type)) {
       broadcastRoom(room, { ...msg, id: me.id, username: me.username }, ws);
       return;
     }
