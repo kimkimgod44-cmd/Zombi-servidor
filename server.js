@@ -797,26 +797,58 @@ app.get('/api/identity/check', async (req, res) => {
   }
 });
 
-// Reclama el nombre y el apodo de un jugador (reemplaza los anteriores de ese jugador)
+// Reclama nombre y apodo usando exclusivamente la identidad vinculada a la sesión.
 app.post('/api/identity/claim', async (req, res) => {
-  const body = req.body || {};
-  const id = String(body.id || '').trim();
-  if (!id || !process.env.DATABASE_URL) return res.json({ success: true });
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+
+  const fields = {};
+  for (const field of ['name', 'nick']) {
+    const value = String((req.body || {})[field] || '').trim();
+    if (value.length > 40) return res.status(400).json({ success: false, error: 'Nombre demasiado largo.' });
+    if (value) fields[field] = value;
+  }
+
+  const client = await pool.connect();
   try {
-    await pool.query('DELETE FROM identity_claims WHERE player_id = $1', [id]);
-    for (const field of ['name', 'nick']) {
-      const value = String(body[field] || '').trim();
-      if (!value) continue;
-      const taken = await pool.query(
-        'SELECT 1 FROM identity_claims WHERE field = $1 AND lower(value) = lower($2) LIMIT 1',
-        [field, value]
-      );
-      if (taken.rows.length) continue;
-      await pool.query('INSERT INTO identity_claims (player_id, field, value) VALUES ($1, $2, $3)', [id, field, value]);
+    await client.query('BEGIN');
+    const account = await client.query(
+      'SELECT player_id FROM users WHERE id = $1 FOR UPDATE',
+      [auth.id]
+    );
+    const playerId = String(account.rows[0]?.player_id || '').trim();
+    if (!playerId || !PLAYER_ID_RE.test(playerId)) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ success: false, error: 'La cuenta no tiene un ID de jugador vinculado.' });
     }
-    res.json({ success: true });
+
+    for (const [field, value] of Object.entries(fields)) {
+      const taken = await client.query(
+        'SELECT 1 FROM identity_claims WHERE field = $1 AND lower(value) = lower($2) AND player_id <> $3 LIMIT 1',
+        [field, value, playerId]
+      );
+      if (taken.rows.length) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ success: false, error: 'Ese nombre o apodo ya está en uso.' });
+      }
+    }
+
+    await client.query('DELETE FROM identity_claims WHERE player_id = $1', [playerId]);
+    for (const [field, value] of Object.entries(fields)) {
+      await client.query(
+        'INSERT INTO identity_claims (player_id, field, value) VALUES ($1, $2, $3)',
+        [playerId, field, value]
+      );
+    }
+    await client.query('COMMIT');
+    return res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ success: false });
+    await client.query('ROLLBACK').catch(() => {});
+    console.error('Error en /api/identity/claim:', err.message);
+    return res.status(500).json({ success: false });
+  } finally {
+    client.release();
   }
 });
 
