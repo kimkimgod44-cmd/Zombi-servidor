@@ -42,6 +42,11 @@ test('rejects mismatched run IDs, invalid counters, and malformed payloads', () 
   assert.throws(() => normalizeMatchLedger({ version: 2, runs: {} }));
 });
 
+test('rejects prototype-sensitive run keys', () => {
+  const payload = JSON.parse('{"version":1,"legacy":{},"runs":{"__proto__":{"runId":"__proto__"}}}');
+  assert.throws(() => normalizeMatchLedger(payload));
+});
+
 test('rejects excessive run counts and excessive death identifiers', () => {
   const runs = {};
   for (let i = 0; i < 5001; i++) { const id = 'r' + i; runs[id] = { runId: id }; }
