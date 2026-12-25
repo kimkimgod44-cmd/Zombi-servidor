@@ -873,6 +873,16 @@ app.post('/api/shop/buy', async (req, res) => {
   try {
     client = await pool.connect();
     await client.query('BEGIN');
+    const sender = await client.query('SELECT username FROM users WHERE id = $1 LIMIT 1', [auth.id]);
+    if (!sender.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(401).json({ error: 'La cuenta ya no está disponible.' });
+    }
+    const requesterName = String(sender.rows[0].username || '').trim();
+    if (!requesterName) {
+      await client.query('ROLLBACK');
+      return res.status(401).json({ error: 'La cuenta no tiene un nombre válido.' });
+    }
     // Serializa compras de la misma cuenta para impedir doble cobro por solicitudes simultáneas.
     const account = await client.query('SELECT coins FROM users WHERE id = $1 FOR UPDATE', [auth.id]);
     if (!account.rows.length) {
@@ -991,14 +1001,14 @@ app.post('/api/friends/request', async (req, res) => {
       }
       if (row.status === 'enviada') {
         await client.query('ROLLBACK');
-        return res.status(409).json({ error: row.from_name.toLowerCase() === String(auth.username).toLowerCase()
+        return res.status(409).json({ error: row.from_name.toLowerCase() === String(requesterName).toLowerCase()
           ? 'Ya enviaste una solicitud a ese jugador.'
           : 'Ese jugador ya te envió una solicitud.' });
       }
     }
     await client.query(
       'INSERT INTO friend_requests (from_user_id, to_user_id, from_name, to_name, status) VALUES ($1, $2, $3, $4, \'enviada\')',
-      [auth.id, target.id, auth.username, target.username]
+      [auth.id, target.id, requesterName, target.username]
     );
     await client.query('COMMIT');
     return res.json({ success: true, status: 'enviada' });
