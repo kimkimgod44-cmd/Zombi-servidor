@@ -89,6 +89,12 @@ POST /api/telemetry solo acepta eventos y categorías allowlisted, además de du
 - El espacio stats-ledger está reservado para la ruta de combinación protegida; el guardado genérico no puede sobrescribirlo.
 - Las fechas de guardado futuras enviadas por el dispositivo se normalizan al reloj del servidor antes de serializar y comparar conflictos.
 
+### IDs de jugador
+
+- Los IDs nuevos siguen la secuencia CX-0000-0004, CX-0000-0005, etc.; el único ID personalizado permitido por el validador es CX-CAR0-LlNA--01.
+- Hay una consulta de vista previa y una migración SQL protegida para YumiTikt y Kary305. No se han ejecutado en Neon. El ID de la cuenta de pruebas (#3) debe confirmarse antes de cualquier asignación.
+- Antes de ejecutar una migración: respaldo de Neon, revisar el resultado de la vista previa y obtener aprobación explícita.
+
 ### Pruebas
 
 Ejecuta node --test tests/*.test.cjs en el backend. Los tests cubren autenticación, amigos, clanes, sesiones WebSocket, límites de frecuencia, economía, validación de guardados y telemetría. Las pruebas con las cuentas reales de Neon y los clientes Android/Chrome siguen siendo manuales.
