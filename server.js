@@ -1208,15 +1208,36 @@ app.post('/api/clans/leave', async (req, res) => {
   try {
     client = await pool.connect();
     await client.query('BEGIN');
-    const r = await client.query('DELETE FROM clan_members WHERE user_id = $1 RETURNING clan_id', [auth.id]);
-    if (!r.rows.length) {
+    const membership = await client.query('SELECT clan_id FROM clan_members WHERE user_id = $1 LIMIT 1', [auth.id]);
+    if (!membership.rows.length) {
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'No perteneces a ningún clan.' });
     }
+    const clanId = Number(membership.rows[0].clan_id);
+    // Serializa salidas y entradas del mismo clan antes de cambiar su liderazgo.
+    await client.query('SELECT id FROM clans WHERE id = $1 FOR UPDATE', [clanId]);
+    const r = await client.query('DELETE FROM clan_members WHERE user_id = $1 AND clan_id = $2 RETURNING clan_id', [auth.id, clanId]);
+    if (!r.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'La membresía cambió. Actualiza el clan e inténtalo de nuevo.' });
+    }
+    // Si sale el líder, transfiere el liderazgo al miembro más antiguo que permanece.
+    await client.query(
+      `UPDATE clans c
+       SET leader_id = (
+         SELECT m.user_id FROM clan_members m
+         WHERE m.clan_id = c.id
+         ORDER BY m.joined_at ASC NULLS LAST, m.user_id ASC
+         LIMIT 1
+       )
+       WHERE c.id = $1 AND c.leader_id = $2
+         AND EXISTS (SELECT 1 FROM clan_members m WHERE m.clan_id = c.id)`,
+      [clanId, auth.id]
+    );
     // La limpieza ocurre dentro de la misma transacción que la salida.
     await client.query(
       'DELETE FROM clans c WHERE c.id = $1 AND NOT EXISTS (SELECT 1 FROM clan_members m WHERE m.clan_id = c.id)',
-      [r.rows[0].clan_id]
+      [clanId]
     );
     await client.query('COMMIT');
     return res.json({ success: true });
