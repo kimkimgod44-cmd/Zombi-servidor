@@ -1,4 +1,5 @@
 const express = require('express');
+const { createRateLimiter } = require('./server-rate-limit.cjs');
 const { validateLeaderboardSubmission, validateCloudSave } = require('./server-input-guards.cjs');
 const cors = require('cors');
 const http = require('http');
@@ -21,6 +22,12 @@ const { findAuthUser } = require('./server-auth-lookup.cjs');
 require('dotenv').config();
 
 const app = express();
+app.set('trust proxy', 1); // Render está detrás de un proxy HTTPS.
+const apiRateLimit = createRateLimiter({ windowMs: 60_000, max: 300 });
+const authRateLimit = createRateLimiter({ windowMs: 15 * 60_000, max: 12 });
+const friendRateLimit = createRateLimiter({ windowMs: 60_000, max: 30 });
+const saveRateLimit = createRateLimiter({ windowMs: 60_000, max: 90 });
+const economyRateLimit = createRateLimiter({ windowMs: 60_000, max: 30 });
 const server = http.createServer(app);
 const port = process.env.PORT || 10000;
 
@@ -35,7 +42,8 @@ const VERIFY_TTL_MS = 24 * 60 * 60 * 1000;   // el enlace caduca en 24 h
 const RESEND_COOLDOWN_MS = 60 * 1000;        // no reenviar más de 1 vez por minuto
 
 app.use(cors());
-app.use(express.json({ limit: '5mb' })); // las partidas guardadas pueden pesar más de 100 KB
+app.use(express.json({ limit: '5mb' }));
+app.use('/api/', apiRateLimit); // las partidas guardadas pueden pesar más de 100 KB
 
 // ========================================================
 // 1. BASE DE DATOS GLOBAL: NEON POSTGRESQL (Tablas y Rankings)
@@ -369,7 +377,7 @@ async function sendWelcomeEmail(user) {
 }
 
 // Registro con Gmail: crea la cuenta NO verificada y envía el correo
-app.post('/api/auth/register', async (req, res) => {
+app.post('/api/auth/register', authRateLimit, async (req, res) => {
   const body = req.body || {};
   const email = String(body.email || '').trim().toLowerCase();
   const handle = String(body.handle || '').trim();
@@ -469,7 +477,7 @@ app.get('/api/auth/verify', async (req, res) => {
 });
 
 // Login: exige cuenta verificada; si no lo está, reenvía el correo (con cooldown)
-app.post('/api/auth/login', async (req, res) => {
+app.post('/api/auth/login', authRateLimit, async (req, res) => {
   const body = req.body || {};
   const ident = String(body.identifier || body.email || body.handle || '').trim();
   const password = String(body.password || '');
@@ -510,7 +518,7 @@ app.get('/api/auth/github/config', (req, res) => {
 });
 
 // Autenticación con GitHub OAuth: solo acepta correos verificados en GitHub
-app.post('/api/auth/github', async (req, res) => {
+app.post('/api/auth/github', authRateLimit, async (req, res) => {
   const { code } = req.body || {};
   if (!code) return res.status(400).json({ error: 'Código OAuth requerido' });
   if (!requireDB(res)) return;
@@ -621,7 +629,7 @@ app.get('/api/leaderboard', async (req, res) => {
 });
 
 // Guardar puntaje en el ranking
-app.post('/api/leaderboard/submit', async (req, res) => {
+app.post('/api/leaderboard/submit', saveRateLimit, async (req, res) => {
   const auth = requireAuth(req, res);
   if (!auth) return;
   if (!requireDB(res)) return;
@@ -651,7 +659,7 @@ app.post('/api/leaderboard/submit', async (req, res) => {
 });
 
 // Guardado y carga en la nube (cualquier cuenta con sesión válida)
-app.post('/api/saves/cloud-save', async (req, res) => {
+app.post('/api/saves/cloud-save', saveRateLimit, async (req, res) => {
   const auth = requireAuth(req, res);
   if (!auth) return;
   if (!requireDB(res)) return;
@@ -751,7 +759,7 @@ app.get('/api/users/recent', async (req, res) => {
 // Descarga todas las partidas en la nube de la cuenta (requiere sesión)
 // Sincronización acumulativa de estadísticas por partida.
 // El bloqueo de fila hace que dos dispositivos puedan fusionar en paralelo sin pisarse.
-app.post('/api/saves/match-ledger', async (req, res) => {
+app.post('/api/saves/match-ledger', saveRateLimit, async (req, res) => {
   const auth = requireAuth(req, res);
   if (!auth) return;
   if (!requireDB(res)) return;
@@ -960,7 +968,7 @@ app.get('/api/shop/state', async (req, res) => {
 });
 
 // Compra un artículo: el precio lo decide el servidor, no el navegador
-app.post('/api/shop/buy', async (req, res) => {
+app.post('/api/shop/buy', economyRateLimit, async (req, res) => {
   const auth = requireAuth(req, res);
   if (!auth) return;
   if (!requireDB(res)) return;
@@ -1004,7 +1012,7 @@ app.post('/api/shop/buy', async (req, res) => {
 });
 
 // Equipa un banner que ya es tuyo
-app.post('/api/shop/equip', async (req, res) => {
+app.post('/api/shop/equip', economyRateLimit, async (req, res) => {
   const auth = requireAuth(req, res);
   if (!auth) return;
   if (!requireDB(res)) return;
@@ -1023,7 +1031,7 @@ app.post('/api/shop/equip', async (req, res) => {
 });
 
 // Monedas diarias: una vez por día (fecha del servidor)
-app.post('/api/shop/daily-claim', async (req, res) => {
+app.post('/api/shop/daily-claim', economyRateLimit, async (req, res) => {
   const auth = requireAuth(req, res);
   if (!auth) return;
   if (!requireDB(res)) return;
@@ -1042,7 +1050,7 @@ app.post('/api/shop/daily-claim', async (req, res) => {
 });
 
 // Solicitud de amistad (el usuario que envía se toma de la sesión; el destinatario es un apodo)
-app.post('/api/friends/request', async (req, res) => {
+app.post('/api/friends/request', friendRateLimit, async (req, res) => {
   const auth = requireAuth(req, res);
   if (!auth) return;
   if (!requireDB(res)) return;
@@ -1275,7 +1283,7 @@ app.get('/api/friends', async (req, res) => {
 });
 
 // Eliminar una amistad o solicitud: siempre se resuelve por IDs de cuenta, nunca por nombre ambiguo.
-app.post('/api/friends/remove', async (req, res) => {
+app.post('/api/friends/remove', friendRateLimit, async (req, res) => {
   const auth = requireAuth(req, res);
   if (!auth) return;
   if (!requireDB(res)) return;
@@ -1309,7 +1317,7 @@ app.post('/api/friends/remove', async (req, res) => {
   }
 });
 
-app.post('/api/friends/respond', async (req, res) => {
+app.post('/api/friends/respond', friendRateLimit, async (req, res) => {
   const auth = requireAuth(req, res);
   if (!auth) return;
   if (!requireDB(res)) return;
@@ -1354,7 +1362,7 @@ app.get('/api/mail', async (req, res) => {
   }
 });
 
-app.post('/api/mail/claim', async (req, res) => {
+app.post('/api/mail/claim', economyRateLimit, async (req, res) => {
   const auth = requireAuth(req, res);
   if (!auth) return;
   if (!requireDB(res)) return;
