@@ -1956,6 +1956,50 @@ wss.on('connection', (ws) => {
       return;
     }
 
+    if (msg.type === 'clan_chat') {
+      if (!allowSocketAction(me, 'clan-chat', 8, 10_000)) return sendTo(ws, { type: 'clan_chat_error', error: 'Estás enviando mensajes demasiado rápido.' });
+      // Solo cuentas autenticadas y miembros verificados por ID reciben el chat del clan.
+      if (!me.authenticated || !dbReady || !Number.isSafeInteger(Number(me.accountId)) || Number(me.accountId) <= 0) {
+        return sendTo(ws, { type: 'clan_chat_error', error: 'Inicia sesión con una cuenta que pertenezca a un clan.' });
+      }
+      try {
+        const { listClanMemberAccountIds } = require('./server-clan-war.cjs');
+        const allowedIds = await listClanMemberAccountIds(pool, me.accountId);
+        if (!allowedIds.has(Number(me.accountId))) {
+          return sendTo(ws, { type: 'clan_chat_error', error: 'No perteneces a un clan sincronizado.' });
+        }
+        const text = String(msg.text || '').trim().slice(0, 240);
+        if (!text) return;
+        const out = JSON.stringify({ type: 'clan_chat', text, from: me.username, user: me.username });
+        for (const [w, c] of clients) {
+          if (w !== ws && w.readyState === WebSocket.OPEN && c.authenticated === true &&
+              allowedIds.has(Number(c.accountId))) w.send(out);
+        }
+      } catch (err) {
+        sendTo(ws, { type: 'clan_chat_error', error: 'No se pudo verificar la membresía del clan.' });
+      }
+      return;
+    }
+    if (msg.type === 'clan_war_start') {
+      if (!allowSocketAction(me, 'clan-war-start', 2, 60_000)) return sendTo(ws, { type: 'clan_war_error', error: 'Espera antes de volver a enviar el aviso.' });
+      if (!me.authenticated || !dbReady || !Number.isSafeInteger(Number(me.accountId)) || Number(me.accountId) <= 0) return;
+      try {
+        const { listClanMemberAccountIds, isClanWarRecipient } = require('./server-clan-war.cjs');
+        const allowedIds = await listClanMemberAccountIds(pool, me.accountId);
+        if (!allowedIds.has(Number(me.accountId))) return;
+        const out = JSON.stringify({
+          type: 'clan_war_start',
+          rival: String(msg.rival || '').trim().slice(0, 80),
+          user: me.username
+        });
+        for (const [w, client] of clients) {
+          if (w.readyState === WebSocket.OPEN && isClanWarRecipient(client, allowedIds, ws, w)) w.send(out);
+        }
+      } catch (err) {
+        sendTo(ws, { type: 'clan_war_error', error: 'No se pudo verificar la membresía del clan.' });
+      }
+      return;
+    }
     const room = me.room ? rooms.get(me.room) : null;
     if (!room || !room.members.has(ws)) return; // solo miembros actuales pueden sincronizar la sala
 
@@ -2025,50 +2069,6 @@ wss.on('connection', (ws) => {
     }
 
     // Clanes: chat y aviso de guerra llegan a todos los jugadores conectados
-    if (msg.type === 'clan_chat') {
-      if (!allowSocketAction(me, 'clan-chat', 8, 10_000)) return sendTo(ws, { type: 'clan_chat_error', error: 'Estás enviando mensajes demasiado rápido.' });
-      // Solo cuentas autenticadas y miembros verificados por ID reciben el chat del clan.
-      if (!me.authenticated || !dbReady || !Number.isSafeInteger(Number(me.accountId)) || Number(me.accountId) <= 0) {
-        return sendTo(ws, { type: 'clan_chat_error', error: 'Inicia sesión con una cuenta que pertenezca a un clan.' });
-      }
-      try {
-        const { listClanMemberAccountIds } = require('./server-clan-war.cjs');
-        const allowedIds = await listClanMemberAccountIds(pool, me.accountId);
-        if (!allowedIds.has(Number(me.accountId))) {
-          return sendTo(ws, { type: 'clan_chat_error', error: 'No perteneces a un clan sincronizado.' });
-        }
-        const text = String(msg.text || '').trim().slice(0, 240);
-        if (!text) return;
-        const out = JSON.stringify({ type: 'clan_chat', text, from: me.username, user: me.username });
-        for (const [w, c] of clients) {
-          if (w !== ws && w.readyState === WebSocket.OPEN && c.authenticated === true &&
-              allowedIds.has(Number(c.accountId))) w.send(out);
-        }
-      } catch (err) {
-        sendTo(ws, { type: 'clan_chat_error', error: 'No se pudo verificar la membresía del clan.' });
-      }
-      return;
-    }
-    if (msg.type === 'clan_war_start') {
-      if (!allowSocketAction(me, 'clan-war-start', 2, 60_000)) return sendTo(ws, { type: 'clan_war_error', error: 'Espera antes de volver a enviar el aviso.' });
-      if (!me.authenticated || !dbReady || !Number.isSafeInteger(Number(me.accountId)) || Number(me.accountId) <= 0) return;
-      try {
-        const { listClanMemberAccountIds, isClanWarRecipient } = require('./server-clan-war.cjs');
-        const allowedIds = await listClanMemberAccountIds(pool, me.accountId);
-        if (!allowedIds.has(Number(me.accountId))) return;
-        const out = JSON.stringify({
-          type: 'clan_war_start',
-          rival: String(msg.rival || '').trim().slice(0, 80),
-          user: me.username
-        });
-        for (const [w, client] of clients) {
-          if (w.readyState === WebSocket.OPEN && isClanWarRecipient(client, allowedIds, ws, w)) w.send(out);
-        }
-      } catch (err) {
-        sendTo(ws, { type: 'clan_war_error', error: 'No se pudo verificar la membresía del clan.' });
-      }
-      return;
-    }
     // Logros públicos: se reenvían a la sala
     if (msg.type === 'achievements') {
       const vr = me.room ? rooms.get(me.room) : null;
