@@ -34,3 +34,42 @@ Configura `GITHUB_CLIENT_ID` y `GITHUB_CLIENT_SECRET`, con la URL de callback co
 - Mantén `.env` fuera de Git.
 - Usa un `JWT_SECRET` distinto para staging y producción.
 - No reutilices la base de datos de producción para pruebas.
+
+## Endurecimiento del sprint (diciembre de 2026)
+
+### Límites de frecuencia
+
+El servidor aplica límites por IP y ruta, con respuesta HTTP 429 y cabecera Retry-After:
+
+- API general: 300 solicitudes/minuto por ruta.
+- Registro, login y OAuth: 12 solicitudes/15 minutos.
+- Amigos: 30 solicitudes/minuto.
+- Guardados y ledger: 90 solicitudes/minuto.
+- Economía y recompensas: 30 solicitudes/minuto.
+- Telemetría: 60 solicitudes/minuto.
+
+Los límites no sustituyen autenticación, validación ni permisos; esas comprobaciones permanecen activas.
+
+### Guardados en la nube
+
+El UPSERT de cloud_saves compara de forma atómica oleada, bajas, tiempo de juego, distancia y, en caso de empate, fecha de actualización. Un guardado con menor progreso no puede reemplazar otro más avanzado aunque envíe una fecha posterior. Los contadores se validan antes de usarse en SQL.
+
+### Amistades
+
+GET /api/friends devuelve los IDs de jugador asociados a cada extremo de la relación (from_id, to_id) para que el frontend pueda excluir relaciones con IDs provisionales. La ruta sigue requiriendo sesión autenticada.
+
+### Telemetría
+
+POST /api/telemetry solo acepta eventos y categorías allowlisted, además de duraciones acotadas. No persiste en Neon. El cliente solo envía datos si la persona activa explícitamente Enviar diagnósticos anónimos. No se envían nombres de usuario, IDs de cuenta, mensajes ni contenido del juego.
+
+### Despliegue y Neon
+
+1. Render backend Zombi-servidor: rama main, build npm install, start npm start.
+2. Render frontend dead-horizon-web: rama main, despliegue estático automático.
+3. Comprueba GET /api/health y los logs de Render tras una prueba de login/guardado.
+4. **No ejecutar migraciones de Neon para estos cambios**: no se añadieron tablas ni índices. Se conservan los datos existentes.
+5. No copiar .env, DATABASE_URL, JWT_SECRET ni credenciales a issues, README o chat.
+
+### Pruebas
+
+Ejecuta node --test tests/*.test.cjs en el backend. Los tests cubren límites de frecuencia, validación de guardados y minimización de telemetría. Las pruebas de concurrencia contra Neon y las pruebas de cliente real siguen siendo manuales.
