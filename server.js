@@ -1410,7 +1410,7 @@ app.post('/api/gold/spend', economyRateLimit, async (req, res) => {
   if (!validation.ok) return res.status(400).json({ error: validation.error });
   try {
     const result = await pool.query(
-      'UPDATE users SET gold = gold - $2 WHERE id = $1 AND gold >= $2 RETURNING gold',
+      'UPDATE users SET gold = COALESCE(gold, 0) - $2 WHERE id = $1 AND COALESCE(gold, 0) >= $2 RETURNING gold',
       [auth.id, validation.amount]
     );
     if (!result.rows.length) {
