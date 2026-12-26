@@ -1660,6 +1660,9 @@ wss.on('connection', (ws) => {
     if (!me.joined && msg.type !== 'join' && msg.type !== 'ping') return;
     if (msg.type === 'ping') {
       const t = Number(msg.t);
+      const now = Date.now();
+      if (me.lastPingAt && now - me.lastPingAt < 5000) return;
+      me.lastPingAt = now;
       if (Number.isSafeInteger(t) && t > 0) sendTo(ws, { type: 'pong', t });
       return;
     }
