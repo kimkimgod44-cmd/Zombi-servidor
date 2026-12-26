@@ -1,6 +1,7 @@
 const express = require('express');
 const { createRateLimiter } = require('./server-rate-limit.cjs');
 const { MAX_COIN_BALANCE, safeCoinCredit, getShopPrice } = require('./shop-economy.cjs');
+const { validateCurrencySpend } = require('./server-currency.cjs');
 const { validateTelemetryEvent } = require('./telemetry-guard.cjs');
 const { normalizeRoomOptions } = require('./room-options.cjs');
 const { validateLeaderboardSubmission, validateCloudSave } = require('./server-input-guards.cjs');
@@ -1399,6 +1400,29 @@ app.post('/api/mail/claim', economyRateLimit, async (req, res) => {
 // DATOS DEL JUGADOR (logros y progreso del navegador, solo claves permitidas)
 // ========================================================
 const USER_DATA_KEYS = new Set(['cloneXit.achv95.v1', 'cloneXit.friends.v1', 'cloneXit.skills.v1', 'cloneXit.profileExtra.v1', 'cloneXit.stash.v1']);
+
+// Gasto de Bolsa de Oro: el servidor descuenta solo si el saldo alcanza.
+app.post('/api/gold/spend', economyRateLimit, async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  const validation = validateCurrencySpend(req.body || {});
+  if (!validation.ok) return res.status(400).json({ error: validation.error });
+  try {
+    const result = await pool.query(
+      'UPDATE users SET gold = gold - $2 WHERE id = $1 AND gold >= $2 RETURNING gold',
+      [auth.id, validation.amount]
+    );
+    if (!result.rows.length) {
+      const account = await pool.query('SELECT gold FROM users WHERE id = $1', [auth.id]);
+      if (!account.rows.length) return res.status(404).json({ error: 'Cuenta no encontrada.' });
+      return res.status(402).json({ error: 'No tienes suficiente Bolsa de Oro.' });
+    }
+    return res.json({ success: true, gold: result.rows[0].gold, spent: validation.amount });
+  } catch (err) {
+    return res.status(500).json({ error: 'No se pudo completar el gasto.' });
+  }
+});
 
 app.get('/api/data/:key', async (req, res) => {
   const auth = requireAuth(req, res);
