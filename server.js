@@ -2028,11 +2028,15 @@ wss.on('connection', (ws) => {
     if (msg.type === 'clan_chat') {
       if (!allowSocketAction(me, 'clan-chat', 8, 10_000)) return sendTo(ws, { type: 'clan_chat_error', error: 'Estás enviando mensajes demasiado rápido.' });
       // Solo cuentas autenticadas y miembros verificados por ID reciben el chat del clan.
-      if (!me.authenticated || !dbReady || !Number.isSafeInteger(Number(me.accountId)) || Number(me.accountId) <= 0) return;
+      if (!me.authenticated || !dbReady || !Number.isSafeInteger(Number(me.accountId)) || Number(me.accountId) <= 0) {
+        return sendTo(ws, { type: 'clan_chat_error', error: 'Inicia sesión con una cuenta que pertenezca a un clan.' });
+      }
       try {
         const { listClanMemberAccountIds } = require('./server-clan-war.cjs');
         const allowedIds = await listClanMemberAccountIds(pool, me.accountId);
-        if (!allowedIds.has(Number(me.accountId))) return;
+        if (!allowedIds.has(Number(me.accountId))) {
+          return sendTo(ws, { type: 'clan_chat_error', error: 'No perteneces a un clan sincronizado.' });
+        }
         const text = String(msg.text || '').trim().slice(0, 240);
         if (!text) return;
         const out = JSON.stringify({ type: 'clan_chat', text, from: me.username, user: me.username });
