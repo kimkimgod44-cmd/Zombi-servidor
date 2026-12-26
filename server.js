@@ -1671,6 +1671,23 @@ wss.on('connection', (ws) => {
         ? rebindDisconnectedSession({ socket: ws, client: me, clients, rooms, now: Date.now() })
         : null;
       sendTo(ws, { type: 'global_history', messages: globalHistory });
+      if (resumed) {
+        const closedRooms = new Set(resumed.closedRooms || []);
+        for (const changedRoom of resumed.changedRooms || []) {
+          if (closedRooms.has(changedRoom)) {
+            for (const spectatorSocket of Array.from(changedRoom.spectators || [])) {
+              const spectator = clients.get(spectatorSocket);
+              if (spectator) spectator.spectating = null;
+              sendTo(spectatorSocket, { type: 'spectate_ended', reason: 'room_closed' });
+            }
+            changedRoom.spectators?.clear();
+            changedRoom.watchers?.clear();
+          } else if (changedRoom !== resumed.room && rooms.get(changedRoom.code) === changedRoom) {
+            updateZombieStream(changedRoom);
+            broadcastRoomUpdate(changedRoom);
+          }
+        }
+      }
       if (resumed && resumed.room) {
         const room = resumed.room;
         const snapshot = buildRoomSnapshot(room, clients);
