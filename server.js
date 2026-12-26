@@ -1975,6 +1975,7 @@ wss.on('connection', (ws) => {
           if (w !== ws && w.readyState === WebSocket.OPEN && c.authenticated === true &&
               allowedIds.has(Number(c.accountId))) w.send(out);
         }
+        sendTo(ws, { type: 'clan_chat_sent', from: me.username, text, sentAt: Date.now() });
       } catch (err) {
         sendTo(ws, { type: 'clan_chat_error', error: 'No se pudo verificar la membresía del clan.' });
       }
