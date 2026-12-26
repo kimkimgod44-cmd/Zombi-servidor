@@ -38,6 +38,24 @@ const { requireJwtSecret } = require('./jwt-secret-guard.cjs');
 // Fallar al arrancar si falta la clave: nunca firmar sesiones con un secreto público.
 const JWT_SECRET = requireJwtSecret(process.env.JWT_SECRET);
 
+// El límite del ranking se aplica por cuenta autenticada, no por IP compartida.
+const leaderboardRateLimit = createRateLimiter({
+  windowMs: 60_000,
+  max: 5,
+  keyGenerator: (req) => {
+    const match = (req.headers.authorization || '').match(/^Bearer (.+)$/);
+    if (match) {
+      try {
+        const identity = jwt.verify(match[1], JWT_SECRET);
+        if (Number.isSafeInteger(Number(identity.id)) && Number(identity.id) > 0) {
+          return `leaderboard:account:${Number(identity.id)}`;
+        }
+      } catch (_) {}
+    }
+    return `leaderboard:unauthenticated:${req.ip || req.socket?.remoteAddress || 'unknown'}`;
+  }
+});
+
 // URL pública de este servidor (Render) y URL del juego (para volver tras verificar)
 const APP_URL = (process.env.APP_URL || `http://localhost:${port}`).replace(/\/$/, '');
 const GAME_URL = (process.env.GAME_URL || APP_URL).replace(/\/$/, '');
@@ -640,7 +658,7 @@ app.get('/api/leaderboard', async (req, res) => {
 });
 
 // Guardar puntaje en el ranking
-app.post('/api/leaderboard/submit', saveRateLimit, async (req, res) => {
+app.post('/api/leaderboard/submit', leaderboardRateLimit, async (req, res) => {
   const auth = requireAuth(req, res);
   if (!auth) return;
   if (!requireDB(res)) return;
@@ -649,6 +667,15 @@ app.post('/api/leaderboard/submit', saveRateLimit, async (req, res) => {
   const { kills, wave_reached, survived_time } = validation.values;
 
   try {
+    const account = await pool.query(
+      'SELECT username, verified FROM users WHERE id = $1 LIMIT 1',
+      [auth.id]
+    );
+    if (!account.rows.length || !account.rows[0].verified) {
+      return res.status(401).json({ error: 'La cuenta ya no está disponible o no está verificada.' });
+    }
+    const canonicalUsername = String(account.rows[0].username || '').trim();
+    if (!canonicalUsername) return res.status(409).json({ error: 'La cuenta no tiene un nombre válido.' });
     await pool.query(`
       INSERT INTO global_leaderboard (user_id, username, kills, wave_reached, survived_time)
       VALUES ($1, $2, $3, $4, $5)
@@ -662,8 +689,8 @@ app.post('/api/leaderboard/submit', saveRateLimit, async (req, res) => {
         (EXCLUDED.kills, EXCLUDED.wave_reached, EXCLUDED.survived_time)
         >
         (global_leaderboard.kills, global_leaderboard.wave_reached, global_leaderboard.survived_time)
-    `, [auth.id, auth.username, kills, wave_reached, survived_time]);
-    res.json({ success: true });
+    `, [auth.id, canonicalUsername, kills, wave_reached, survived_time]);
+    res.json({ success: true, verified: false, message: 'Registro recibido; las estadísticas no están verificadas por simulación del servidor.' });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
