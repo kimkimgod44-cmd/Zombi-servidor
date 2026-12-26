@@ -1497,6 +1497,7 @@ const MAX_SPECTATORS = 10;
 const MAX_ROOM = 8;
 const RECONNECT_GRACE_MS = 45_000;
 const globalHistory = []; // últimos 50 mensajes del chat global
+const pendingDuoInvites = new Map(); // invitaciones verificadas por cuenta, sala y TTL
 
 function roomCode() {
   const chars = PLAYER_ID_ALPHABET;
@@ -2085,8 +2086,9 @@ wss.on('connection', (ws) => {
     if (msg.type === 'duo_invite') {
       if (!allowSocketAction(me, 'duo-invite', 8, 60_000)) return sendTo(ws, { type: 'duo_invite_error', error: 'Has enviado demasiadas invitaciones. Espera un momento.' });
       const room = me.room ? rooms.get(me.room) : null;
-      if (!me.authenticated || !room || !dbReady) {
-        sendTo(ws, { type: 'duo_invite_error', error: 'Debes estar conectado a una sala con tu cuenta para invitar.' });
+      if (!me.authenticated || !room || !room.members.has(ws) || !dbReady ||
+          !Number.isSafeInteger(Number(me.accountId)) || Number(me.accountId) <= 0) {
+        sendTo(ws, { type: 'duo_invite_error', error: 'Debes entrar a una sala con una cuenta válida para invitar.' });
         return;
       }
       const recipient = findUniqueSocketRecipient(
@@ -2094,14 +2096,24 @@ wss.on('connection', (ws) => {
         { sender: ws, targetUsername: String(msg.to || ''), openState: WebSocket.OPEN }
       );
       if (!recipient) {
-        sendTo(ws, { type: 'duo_invite_error', error: 'Ese amigo no está conectado en esta sala.' });
+        sendTo(ws, { type: 'duo_invite_error', error: 'Ese amigo no está conectado de forma única en esta sala.' });
         return;
       }
       const [targetWs, target] = recipient;
-      if (!target.authenticated || !Number.isSafeInteger(Number(target.accountId))) {
+      if (!target.authenticated || !Number.isSafeInteger(Number(target.accountId)) || Number(target.accountId) <= 0) {
         sendTo(ws, { type: 'duo_invite_error', error: 'El amigo debe entrar con su cuenta.' });
         return;
       }
+
+      const now = Date.now();
+      for (const [key, invite] of pendingDuoInvites) {
+        if (!invite || now - invite.createdAt > 60_000) pendingDuoInvites.delete(key);
+      }
+      if (pendingDuoInvites.size > 5000) {
+        const oldest = pendingDuoInvites.keys().next().value;
+        if (oldest) pendingDuoInvites.delete(oldest);
+      }
+
       try {
         const friendship = await pool.query(
           `SELECT id FROM friend_requests
@@ -2112,18 +2124,45 @@ wss.on('connection', (ws) => {
           [me.accountId, target.accountId]
         );
         if (!friendship.rows.length) {
-          sendTo(ws, { type: 'duo_invite_error', error: 'Solo puedes invitar a amigos que hayan aceptado tu solicitud.' });
+          sendTo(ws, { type: 'duo_invite_error', error: 'Solo puedes formar dúo con amigos que hayan aceptado tu solicitud.' });
           return;
         }
         if (clients.get(ws) !== me || clients.get(targetWs) !== target ||
             ws.readyState !== WebSocket.OPEN || targetWs.readyState !== WebSocket.OPEN ||
-            me.room !== target.room) return;
+            me.room !== target.room || !room.members.has(ws) || !room.members.has(targetWs)) return;
+
+        if (msg.accepted === true) {
+          const key = `${room.code}:${Number(target.accountId)}:${Number(me.accountId)}`;
+          const pending = pendingDuoInvites.get(key);
+          if (!pending || pending.roomCode !== room.code ||
+              pending.fromId !== Number(target.accountId) || pending.toId !== Number(me.accountId) ||
+              now - pending.createdAt > 60_000) {
+            return sendTo(ws, { type: 'duo_invite_error', error: 'La invitación ya venció o no existe.' });
+          }
+          pendingDuoInvites.delete(key);
+          sendTo(targetWs, {
+            type: 'duo_invite', from: me.username, to: target.username, accepted: true
+          });
+          sendTo(ws, {
+            type: 'duo_invite_accepted', from: target.username, to: me.username, accepted: true
+          });
+          return;
+        }
+
+        const key = `${room.code}:${Number(me.accountId)}:${Number(target.accountId)}`;
+        pendingDuoInvites.set(key, {
+          roomCode: room.code,
+          fromId: Number(me.accountId),
+          toId: Number(target.accountId),
+          createdAt: now
+        });
         sendTo(targetWs, {
           type: 'duo_invite',
           from: me.username,
           to: target.username,
-          accepted: !!msg.accepted
+          accepted: false
         });
+        sendTo(ws, { type: 'duo_invite_sent', to: target.username });
       } catch (_) {
         sendTo(ws, { type: 'duo_invite_error', error: 'No se pudo validar la amistad. Inténtalo de nuevo.' });
       }
