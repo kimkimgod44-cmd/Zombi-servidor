@@ -20,3 +20,14 @@ test('accepts only safe cloud save slots and object payloads', () => {
 test('rejects cloud saves that exceed the size limit', () => {
   assert.equal(validateCloudSave({ saveData: { data: 'x'.repeat(1_000_001) } }).ok, false);
 });
+test('validates save progress metrics used by the conflict guard', () => {
+  const valid = { saveData: { updatedAt: '2026-12-25T00:00:00Z', horde: { wave: 4 }, stats: { kills: 20, distance: 12.5 }, playTime: 900 } };
+  assert.equal(validateCloudSave(valid).ok, true);
+  for (const saveData of [
+    { horde: { wave: -1 } },
+    { horde: { wave: 1.5 } },
+    { stats: { kills: -2 } },
+    { playTime: 'NaN' },
+    { stats: { distance: Infinity } }
+  ]) assert.equal(validateCloudSave({ saveData }).ok, false);
+});
