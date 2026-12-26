@@ -80,3 +80,8 @@ Ejecuta node --test tests/*.test.cjs en el backend. Los tests cubren límites de
 - El cliente mide RTT mediante ping/pong cada 15 segundos. El servidor limita esos mensajes por conexión.
 - El ping que se muestra en la lista es el RTT del jugador actual al servidor, no una medición individual de cada sala o de cada miembro.
 - La elección de nuevo anfitrión tras la salida/desconexión del anfitrión ya existe en la lógica de salas; debe probarse con dos clientes reales.
+
+
+## Recuperación segura de amistades heredadas
+
+Si existen filas antiguas en `friend_requests` sin `from_user_id` o `to_user_id`, la API nueva no puede asociarlas por nombre ambiguo. Hay una migración manual en `migrations/20261226_backfill_friend_account_ids.sql`: solo completa IDs cuando el nombre coincide con una única cuenta y conserva nombres, estados y filas ambiguas. **No se ejecuta al iniciar el servidor**. Antes de aplicarla en Neon, realiza un respaldo y revisa primero cuántas filas quedarían enlazadas.
