@@ -16,6 +16,7 @@ const { checkRoomAdmission } = require('./server-ws-room.cjs');
 const { rebindDisconnectedSession, electRoomHost, buildRoomSnapshot } = require('./server-ws-session.cjs');
 const { acceptHostZombieSnapshot } = require('./server-ws-zombies.cjs');
 const { removeFriendRelation } = require('./server-friend-relations.cjs');
+const { normalizeMatchLedger, mergeMatchLedgers } = require('./server-match-ledger.cjs');
 const { findAuthUser } = require('./server-auth-lookup.cjs');
 require('dotenv').config();
 
@@ -748,6 +749,79 @@ app.get('/api/users/recent', async (req, res) => {
 });
 
 // Descarga todas las partidas en la nube de la cuenta (requiere sesión)
+// Sincronización acumulativa de estadísticas por partida.
+// El bloqueo de fila hace que dos dispositivos puedan fusionar en paralelo sin pisarse.
+app.post('/api/saves/match-ledger', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  const userId = Number(auth.id);
+  if (!Number.isSafeInteger(userId) || userId <= 0) {
+    return res.status(401).json({ error: 'La sesión no identifica una cuenta válida.' });
+  }
+
+  let incoming;
+  try {
+    incoming = normalizeMatchLedger(req.body?.ledger);
+  } catch (err) {
+    return res.status(400).json({ error: err.message || 'El registro de partidas no es válido.' });
+  }
+
+  let client;
+  let transactionStarted = false;
+  try {
+    client = await pool.connect();
+    await client.query('BEGIN');
+    transactionStarted = true;
+    const emptyLedger = JSON.stringify({ version: 1, legacy: {}, runs: {} });
+    const inserted = await client.query(
+      "INSERT INTO cloud_saves (user_id, save_slot, save_data) VALUES ($1, 'stats-ledger', $2::jsonb) ON CONFLICT (user_id, save_slot) DO NOTHING RETURNING user_id",
+      [userId, emptyLedger]
+    );
+    const current = await client.query(
+      "SELECT save_data FROM cloud_saves WHERE user_id = $1 AND save_slot = 'stats-ledger' FOR UPDATE",
+      [userId]
+    );
+    if (!current.rows.length) throw new Error('No se pudo bloquear el registro de estadísticas.');
+    let currentLedger;
+    if (inserted.rowCount === 1) {
+      // Migración de lectura única: el agregado anterior se conserva como base,
+      // y a partir de aquí solo se suman registros de partidas identificadas.
+      const legacy = await client.query(
+        "SELECT save_data FROM cloud_saves WHERE user_id = $1 AND save_slot = 'stats' LIMIT 1",
+        [userId]
+      );
+      currentLedger = normalizeMatchLedger({
+        version: 1,
+        legacy: legacy.rows[0]?.save_data?.stats || {},
+        runs: {}
+      });
+    } else {
+      currentLedger = normalizeMatchLedger(current.rows[0].save_data);
+    }
+    const merged = mergeMatchLedgers(currentLedger, incoming);
+    await client.query(
+      "UPDATE cloud_saves SET save_data = $2::jsonb, updated_at = CURRENT_TIMESTAMP WHERE user_id = $1 AND save_slot = 'stats-ledger'",
+      [userId, JSON.stringify(merged)]
+    );
+    await client.query('COMMIT');
+    transactionStarted = false;
+    return res.json({ success: true, ledger: merged });
+  } catch (err) {
+    if (client && transactionStarted) {
+      try { await client.query('ROLLBACK'); } catch (_) { /* conservar el error original */ }
+    }
+    console.error('Error en /api/saves/match-ledger:', err.message);
+    if (err instanceof RangeError) {
+      return res.status(413).json({ error: err.message || 'El registro combinado supera el tamaño permitido.' });
+    }
+    return res.status(500).json({ error: 'No se pudieron fusionar las estadísticas.' });
+  } finally {
+    client?.release();
+  }
+});
+
+
 app.get('/api/saves/cloud-all', async (req, res) => {
   const auth = requireAuth(req, res);
   if (!auth) return;
@@ -788,26 +862,62 @@ app.get('/api/identity/check', async (req, res) => {
   }
 });
 
-// Reclama el nombre y el apodo de un jugador (reemplaza los anteriores de ese jugador)
+// Reclama nombre y apodo usando exclusivamente la identidad vinculada a la sesión.
 app.post('/api/identity/claim', async (req, res) => {
-  const body = req.body || {};
-  const id = String(body.id || '').trim();
-  if (!id || !process.env.DATABASE_URL) return res.json({ success: true });
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+
+  const fields = {};
+  for (const field of ['name', 'nick']) {
+    const value = String((req.body || {})[field] || '').trim();
+    if (value.length > 40) return res.status(400).json({ success: false, error: 'Nombre demasiado largo.' });
+    if (value) fields[field] = value;
+  }
+  if (!Object.keys(fields).length) {
+    return res.status(400).json({ success: false, error: 'Falta el nombre o apodo.' });
+  }
+
+  let client;
   try {
-    await pool.query('DELETE FROM identity_claims WHERE player_id = $1', [id]);
-    for (const field of ['name', 'nick']) {
-      const value = String(body[field] || '').trim();
-      if (!value) continue;
-      const taken = await pool.query(
-        'SELECT 1 FROM identity_claims WHERE field = $1 AND lower(value) = lower($2) LIMIT 1',
-        [field, value]
-      );
-      if (taken.rows.length) continue;
-      await pool.query('INSERT INTO identity_claims (player_id, field, value) VALUES ($1, $2, $3)', [id, field, value]);
+    client = await pool.connect();
+    await client.query('BEGIN');
+    const account = await client.query(
+      'SELECT player_id FROM users WHERE id = $1 FOR UPDATE',
+      [auth.id]
+    );
+    const playerId = String(account.rows[0]?.player_id || '').trim();
+    if (!playerId || !PLAYER_ID_RE.test(playerId)) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ success: false, error: 'La cuenta no tiene un ID de jugador vinculado.' });
     }
-    res.json({ success: true });
+
+    for (const [field, value] of Object.entries(fields)) {
+      const taken = await client.query(
+        'SELECT 1 FROM identity_claims WHERE field = $1 AND lower(value) = lower($2) AND player_id <> $3 LIMIT 1',
+        [field, value, playerId]
+      );
+      if (taken.rows.length) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ success: false, error: 'Ese nombre o apodo ya está en uso.' });
+      }
+    }
+
+    await client.query('DELETE FROM identity_claims WHERE player_id = $1', [playerId]);
+    for (const [field, value] of Object.entries(fields)) {
+      await client.query(
+        'INSERT INTO identity_claims (player_id, field, value) VALUES ($1, $2, $3)',
+        [playerId, field, value]
+      );
+    }
+    await client.query('COMMIT');
+    return res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ success: false });
+    if (client) await client.query('ROLLBACK').catch(() => {});
+    console.error('Error en /api/identity/claim:', err.message);
+    return res.status(500).json({ success: false });
+  } finally {
+    if (client) client.release();
   }
 });
 
