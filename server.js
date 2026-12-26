@@ -1727,6 +1727,7 @@ wss.on('connection', (ws) => {
     }
 
     if (msg.type === 'dm_history') {
+      if (!allowSocketAction(me, 'direct-message-history', 20, 60_000)) return sendTo(ws, { type: 'dm_error', error: 'Espera un momento antes de consultar más conversaciones.' });
       const other = String(msg.with || '').trim().slice(0, 40);
       if (!me.authenticated || !other || !process.env.DATABASE_URL) {
         return sendTo(ws, { type: 'dm_history', with: other, messages: [] });
@@ -1757,6 +1758,7 @@ wss.on('connection', (ws) => {
     }
 
     if (msg.type === 'room_list') {
+      if (!allowSocketAction(me, 'room-list', 12, 60_000)) return sendTo(ws, { type: 'room_error', error: 'Estás actualizando la lista demasiado rápido.' });
       const list = Array.from(rooms.values())
         .filter((r) => r.members.size > 0)
         .map((r) => {
@@ -1820,6 +1822,7 @@ wss.on('connection', (ws) => {
     }
 
     if (msg.type === 'spectate_friend') {
+      if (!allowSocketAction(me, 'spectate-friend', 6, 60_000)) return sendTo(ws, { type: 'spectate_error', error: 'Espera un momento antes de volver a solicitar acceso.' });
       const wanted = String(msg.target || '').trim().toLowerCase();
       if (!wanted) return;
       if (!me.authenticated || !Number.isSafeInteger(Number(me.accountId))) {
@@ -1963,6 +1966,7 @@ wss.on('connection', (ws) => {
       return;
     }
     if (msg.type === 'clan_war_start') {
+      if (!allowSocketAction(me, 'clan-war-start', 2, 60_000)) return sendTo(ws, { type: 'clan_war_error', error: 'Espera antes de volver a enviar el aviso.' });
       if (!me.authenticated || !dbReady || !Number.isSafeInteger(Number(me.accountId)) || Number(me.accountId) <= 0) return;
       try {
         const { listClanMemberAccountIds, isClanWarRecipient } = require('./server-clan-war.cjs');
@@ -1990,6 +1994,7 @@ wss.on('connection', (ws) => {
 
     // Invitaciones de dúo: el servidor valida amistad y presencia en la misma sala.
     if (msg.type === 'duo_invite') {
+      if (!allowSocketAction(me, 'duo-invite', 8, 60_000)) return sendTo(ws, { type: 'duo_invite_error', error: 'Has enviado demasiadas invitaciones. Espera un momento.' });
       const room = me.room ? rooms.get(me.room) : null;
       if (!me.authenticated || !room || !dbReady) {
         sendTo(ws, { type: 'duo_invite_error', error: 'Debes estar conectado a una sala con tu cuenta para invitar.' });
