@@ -16,6 +16,7 @@ const { checkRoomAdmission } = require('./server-ws-room.cjs');
 const { rebindDisconnectedSession, electRoomHost, buildRoomSnapshot } = require('./server-ws-session.cjs');
 const { acceptHostZombieSnapshot } = require('./server-ws-zombies.cjs');
 const { removeFriendRelation } = require('./server-friend-relations.cjs');
+const { findAuthUser } = require('./server-auth-lookup.cjs');
 require('dotenv').config();
 
 const app = express();
@@ -471,16 +472,7 @@ app.post('/api/auth/login', async (req, res) => {
   if (!requireDB(res)) return;
 
   try {
-    const q = await pool.query(
-      'SELECT * FROM users WHERE lower(handle) = lower($1) OR lower(email) = lower($1) LIMIT 1',
-      [ident]
-    );
-    let user = q.rows[0];
-    if (!user) {
-      // También permite iniciar sesión con el apodo si identifica una sola cuenta.
-      const byNick = await pool.query('SELECT * FROM users WHERE lower(username) = lower($1) LIMIT 2', [ident]);
-      if (byNick.rows.length === 1) user = byNick.rows[0];
-    }
+    const user = await findAuthUser(pool, ident);
     if (!user || !user.password_hash) {
       return res.status(401).json({ error: 'User o contraseña incorrectos.' });
     }
