@@ -1932,6 +1932,7 @@ wss.on('connection', (ws) => {
     // Instantánea de infectados cercanos (solo se reenvía a quien la pidió)
     if (msg.type === 'spec_zombies') {
       if (!room.watchers.size) return;
+      if (!allowSocketAction(me, 'spectator-zombie-stream', 6, 1_000)) return;
       const zombies = sanitizeZombieSnapshot(msg.z);
       if (!zombies) return;
       const payload = JSON.stringify({ type: 'spec_zombies', id: me.id, z: zombies });
