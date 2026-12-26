@@ -20,6 +20,7 @@ const { rebindDisconnectedSession, electRoomHost, buildRoomSnapshot } = require(
 const { acceptHostZombieSnapshot } = require('./server-ws-zombies.cjs');
 const { removeFriendRelation } = require('./server-friend-relations.cjs');
 const { normalizeMatchLedger, mergeMatchLedgers } = require('./server-match-ledger.cjs');
+const { saveMatchLedger } = require('./server-match-ledger-store.cjs');
 const { findAuthUser } = require('./server-auth-lookup.cjs');
 require('dotenv').config();
 
@@ -796,67 +797,20 @@ app.post('/api/saves/match-ledger', saveRateLimit, async (req, res) => {
     return res.status(401).json({ error: 'La sesión no identifica una cuenta válida.' });
   }
 
-  let incoming;
   try {
-    incoming = normalizeMatchLedger(req.body?.ledger);
-  } catch (err) {
-    return res.status(400).json({ error: err.message || 'El registro de partidas no es válido.' });
-  }
-
-  let client;
-  let transactionStarted = false;
-  try {
-    client = await pool.connect();
-    await client.query('BEGIN');
-    transactionStarted = true;
-    const emptyLedger = JSON.stringify({ version: 1, legacy: {}, runs: {} });
-    const inserted = await client.query(
-      "INSERT INTO cloud_saves (user_id, save_slot, save_data) VALUES ($1, 'stats-ledger', $2::jsonb) ON CONFLICT (user_id, save_slot) DO NOTHING RETURNING user_id",
-      [userId, emptyLedger]
-    );
-    const current = await client.query(
-      "SELECT save_data FROM cloud_saves WHERE user_id = $1 AND save_slot = 'stats-ledger' FOR UPDATE",
-      [userId]
-    );
-    if (!current.rows.length) throw new Error('No se pudo bloquear el registro de estadísticas.');
-    let currentLedger;
-    if (inserted.rowCount === 1) {
-      // Migración de lectura única: el agregado anterior se conserva como base,
-      // y a partir de aquí solo se suman registros de partidas identificadas.
-      const legacy = await client.query(
-        "SELECT save_data FROM cloud_saves WHERE user_id = $1 AND save_slot = 'stats' LIMIT 1",
-        [userId]
-      );
-      currentLedger = normalizeMatchLedger({
-        version: 1,
-        legacy: legacy.rows[0]?.save_data?.stats || {},
-        runs: {}
-      });
-    } else {
-      currentLedger = normalizeMatchLedger(current.rows[0].save_data);
-    }
-    const merged = mergeMatchLedgers(currentLedger, incoming);
-    await client.query(
-      "UPDATE cloud_saves SET save_data = $2::jsonb, updated_at = CURRENT_TIMESTAMP WHERE user_id = $1 AND save_slot = 'stats-ledger'",
-      [userId, JSON.stringify(merged)]
-    );
-    await client.query('COMMIT');
-    transactionStarted = false;
+    const merged = await saveMatchLedger(pool, userId, req.body?.ledger);
     return res.json({ success: true, ledger: merged });
   } catch (err) {
-    if (client && transactionStarted) {
-      try { await client.query('ROLLBACK'); } catch (_) { /* conservar el error original */ }
+    if (err instanceof TypeError) {
+      return res.status(400).json({ error: err.message || 'El registro de partidas no es válido.' });
     }
-    console.error('Error en /api/saves/match-ledger:', err.message);
     if (err instanceof RangeError) {
       return res.status(413).json({ error: err.message || 'El registro combinado supera el tamaño permitido.' });
     }
+    console.error('Error en /api/saves/match-ledger:', err.message);
     return res.status(500).json({ error: 'No se pudieron fusionar las estadísticas.' });
-  } finally {
-    client?.release();
   }
 });
-
 
 app.get('/api/saves/cloud-all', async (req, res) => {
   const auth = requireAuth(req, res);
