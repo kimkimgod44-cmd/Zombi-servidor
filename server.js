@@ -23,6 +23,7 @@ const { normalizeMatchLedger, mergeMatchLedgers } = require('./server-match-ledg
 const { saveMatchLedger } = require('./server-match-ledger-store.cjs');
 const { findAuthUser } = require('./server-auth-lookup.cjs');
 const { listFriendRelations } = require('./server-friends-query.cjs');
+const { duplicateFriendRequestMessage } = require('./server-friend-request-state.cjs');
 require('dotenv').config();
 
 const app = express();
@@ -1076,7 +1077,7 @@ app.post('/api/friends/request', friendRateLimit, async (req, res) => {
     const secondId = Math.max(Number(auth.id), Number(target.id));
     await client.query('SELECT pg_advisory_xact_lock($1, $2)', [firstId, secondId]);
     const existing = await client.query(
-      `SELECT status, from_name, to_name FROM friend_requests
+      `SELECT status, from_user_id, from_name, to_name FROM friend_requests
        WHERE (from_user_id = $1 AND to_user_id = $2)
           OR (from_user_id = $2 AND to_user_id = $1)
        ORDER BY created_at DESC LIMIT 1`,
@@ -1090,9 +1091,7 @@ app.post('/api/friends/request', friendRateLimit, async (req, res) => {
       }
       if (row.status === 'enviada') {
         await client.query('ROLLBACK');
-        return res.status(409).json({ error: row.from_name.toLowerCase() === String(requesterName).toLowerCase()
-          ? 'Ya enviaste una solicitud a ese jugador.'
-          : 'Ese jugador ya te envió una solicitud.' });
+        return res.status(409).json({ error: duplicateFriendRequestMessage(row, auth.id) });
       }
     }
     await client.query(
