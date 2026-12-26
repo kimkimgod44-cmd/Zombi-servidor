@@ -16,6 +16,7 @@ const { createDatabaseConfig } = require('./server-db-config.cjs');
 const { resolveSocketIdentity } = require('./server-ws-auth.cjs');
 const { findUniqueSocketRecipient } = require('./server-ws-routing.cjs');
 const { checkRoomAdmission } = require('./server-ws-room.cjs');
+const { createSocketRateLimiter } = require('./server-ws-rate-limit.cjs');
 const { rebindDisconnectedSession, electRoomHost, buildRoomSnapshot } = require('./server-ws-session.cjs');
 const { acceptHostZombieSnapshot } = require('./server-ws-zombies.cjs');
 const { removeFriendRelation } = require('./server-friend-relations.cjs');
@@ -1429,6 +1430,7 @@ app.get('/api/health', (req, res) => {
 const wss = new WebSocketServer({ server, maxPayload: 64 * 1024 });
 const clients = new Map();   // ws -> { id, username, room }
 const rooms = new Map();     // code -> { code, host, members: Set<ws>, spectators: Set<ws>, watchers: Set<ws>, started, createdAt }
+const socketRateLimiter = createSocketRateLimiter();
 const MAX_SPECTATORS = 10;
 const MAX_ROOM = 8;
 const RECONNECT_GRACE_MS = 45_000;
@@ -1445,6 +1447,13 @@ function roomCode() {
 
 function sendTo(ws, data) {
   if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(data));
+}
+
+function allowSocketAction(client, category, max, windowMs) {
+  const identity = client && client.authenticated && Number.isSafeInteger(Number(client.accountId)) && Number(client.accountId) > 0
+    ? 'account:' + Number(client.accountId)
+    : 'guest:' + String(client?.id || 'unknown');
+  return socketRateLimiter.allow(identity + ':' + category, max, windowMs);
 }
 
 function roomMembers(room, exclude = null) {
@@ -1663,6 +1672,7 @@ wss.on('connection', (ws) => {
 
     // ---------- chat global ----------
     if (msg.type === 'global_chat') {
+      if (!allowSocketAction(me, 'global-chat', 8, 10_000)) return sendTo(ws, { type: 'chat_error', error: 'Estás enviando mensajes demasiado rápido.' });
       const text = String(msg.text || '').trim().slice(0, 200);
       if (!text) return;
       const entry = { username: me.username, avatar: me.avatar, text, ts: Date.now() };
@@ -1677,6 +1687,7 @@ wss.on('connection', (ws) => {
 
     // ---------- mensajes privados (guardados; notifican si está conectado) ----------
     if (msg.type === 'dm') {
+      if (!allowSocketAction(me, 'direct-message', 8, 60_000)) return sendTo(ws, { type: 'dm_error', error: 'Espera un momento antes de enviar más mensajes.' });
       if (!me.authenticated || !Number.isSafeInteger(Number(me.accountId))) {
         return sendTo(ws, { type: 'dm_error', error: 'Inicia sesión para enviar mensajes privados.' });
       }
@@ -1768,6 +1779,7 @@ wss.on('connection', (ws) => {
     }
 
     if (msg.type === 'room_create') {
+      if (!allowSocketAction(me, 'room-create', 3, 60_000)) return sendTo(ws, { type: 'room_error', error: 'Has creado demasiadas salas. Espera un minuto.' });
       const options = normalizeRoomOptions({ map: msg.map, difficulty: msg.difficulty });
       const room = { code: roomCode(), host: me.id, ...options, members: new Set(), spectators: new Set(), watchers: new Set(), started: false, revision: 1, zombies: [], zombieSeq: 0, zombieUpdatedAt: 0, createdAt: Date.now() };
       rooms.set(room.code, room);
@@ -1776,6 +1788,7 @@ wss.on('connection', (ws) => {
     }
 
     if (msg.type === 'room_join') {
+      if (!allowSocketAction(me, 'room-join', 12, 60_000)) return sendTo(ws, { type: 'room_error', error: 'Estás intentando entrar a demasiadas salas. Espera un momento.' });
       const code = String(msg.code || '').trim().toUpperCase();
       const room = rooms.get(code);
       if (!room) return sendTo(ws, { type: 'room_error', error: 'Esa sala no existe o ya se cerró.' });
@@ -1928,6 +1941,7 @@ wss.on('connection', (ws) => {
 
     // Clanes: chat y aviso de guerra llegan a todos los jugadores conectados
     if (msg.type === 'clan_chat') {
+      if (!allowSocketAction(me, 'clan-chat', 8, 10_000)) return sendTo(ws, { type: 'clan_chat_error', error: 'Estás enviando mensajes demasiado rápido.' });
       // Solo cuentas autenticadas y miembros verificados por ID reciben el chat del clan.
       if (!me.authenticated || !dbReady || !Number.isSafeInteger(Number(me.accountId)) || Number(me.accountId) <= 0) return;
       try {
