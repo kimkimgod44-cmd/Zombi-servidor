@@ -73,3 +73,10 @@ POST /api/telemetry solo acepta eventos y categorías allowlisted, además de du
 ### Pruebas
 
 Ejecuta node --test tests/*.test.cjs en el backend. Los tests cubren límites de frecuencia, validación de guardados y minimización de telemetría. Las pruebas de concurrencia contra Neon y las pruebas de cliente real siguen siendo manuales.
+### Salas cooperativas
+
+- La lista pública de salas devuelve modo cooperativo, dificultad, mapa, anfitrión, estado, capacidad y nombres de jugadores.
+- Las dificultades aceptadas al crear sala son facil, normal y dificil; los mapas se normalizan con una lista permitida.
+- El cliente mide RTT mediante ping/pong cada 15 segundos. El servidor limita esos mensajes por conexión.
+- El ping que se muestra en la lista es el RTT del jugador actual al servidor, no una medición individual de cada sala o de cada miembro.
+- La elección de nuevo anfitrión tras la salida/desconexión del anfitrión ya existe en la lógica de salas; debe probarse con dos clientes reales.
