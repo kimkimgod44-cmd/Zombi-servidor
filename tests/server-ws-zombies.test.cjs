@@ -21,6 +21,8 @@ test('rejects malformed rows, duplicate ids, invalid types and out-of-range valu
   assert.equal(sanitizeZombieSnapshot([[0, 1, 2]]), null);
   assert.equal(sanitizeZombieSnapshot([[0, 1, 2, 3, 0, 'z', 100], [0, 1, 2, 3, 0, 'z', 90]]), null);
   assert.equal(sanitizeZombieSnapshot([[99, 1, 2, 3, 0, 'z', 100]]), null);
+  const oversized = Array.from({ length: 41 }, (_, i) => [0, i, 2, 3, 0, `z-${i}`, 100]);
+  assert.equal(sanitizeZombieSnapshot(oversized), null);
   assert.equal(sanitizeZombieSnapshot([[0, 100001, 2, 3, 0, 'z', 100]]), null);
 });
 
