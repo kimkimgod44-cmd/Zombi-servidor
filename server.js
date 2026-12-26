@@ -129,17 +129,6 @@ async function initDB() {
       );
       ALTER TABLE direct_messages ADD COLUMN IF NOT EXISTS from_user_id INTEGER REFERENCES users(id) ON DELETE CASCADE;
       ALTER TABLE direct_messages ADD COLUMN IF NOT EXISTS to_user_id INTEGER REFERENCES users(id) ON DELETE CASCADE;
-      -- Vincula mensajes antiguos solo cuando el nombre identifica una cuenta única y ya existía al enviarse.
-      UPDATE direct_messages dm SET from_user_id = u.id
-      FROM users u
-      WHERE dm.from_user_id IS NULL AND lower(dm.from_name) = lower(u.username)
-        AND dm.created_at >= u.created_at
-        AND (SELECT COUNT(*) FROM users x WHERE lower(x.username) = lower(dm.from_name)) = 1;
-      UPDATE direct_messages dm SET to_user_id = u.id
-      FROM users u
-      WHERE dm.to_user_id IS NULL AND lower(dm.to_name) = lower(u.username)
-        AND dm.created_at >= u.created_at
-        AND (SELECT COUNT(*) FROM users x WHERE lower(x.username) = lower(dm.to_name)) = 1;
       CREATE INDEX IF NOT EXISTS dm_users_created_idx ON direct_messages (from_user_id, to_user_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS dm_from_to_idx ON direct_messages (lower(from_name), lower(to_name));
       CREATE TABLE IF NOT EXISTS identity_claims (
@@ -181,17 +170,6 @@ async function initDB() {
       );
       ALTER TABLE friend_requests ADD COLUMN IF NOT EXISTS from_user_id INTEGER REFERENCES users(id) ON DELETE CASCADE;
       ALTER TABLE friend_requests ADD COLUMN IF NOT EXISTS to_user_id INTEGER REFERENCES users(id) ON DELETE CASCADE;
-      -- Backfill only when a legacy username identifies exactly one account.
-      UPDATE friend_requests fr SET from_user_id = u.id
-      FROM users u
-      WHERE fr.from_user_id IS NULL
-        AND lower(fr.from_name) = lower(u.username)
-        AND (SELECT COUNT(*) FROM users x WHERE lower(x.username) = lower(fr.from_name)) = 1;
-      UPDATE friend_requests fr SET to_user_id = u.id
-      FROM users u
-      WHERE fr.to_user_id IS NULL
-        AND lower(fr.to_name) = lower(u.username)
-        AND (SELECT COUNT(*) FROM users x WHERE lower(x.username) = lower(fr.to_name)) = 1;
       CREATE INDEX IF NOT EXISTS friend_requests_from_user_idx ON friend_requests (from_user_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS friend_requests_to_user_idx ON friend_requests (to_user_id, created_at DESC);
       ALTER TABLE users ADD COLUMN IF NOT EXISTS coins INTEGER DEFAULT 350;
