@@ -725,7 +725,7 @@ app.post('/api/saves/cloud-save', saveRateLimit, async (req, res) => {
           THEN (cloud_saves.save_data->>'playTime')::numeric ELSE 0 END,
         CASE WHEN COALESCE(cloud_saves.save_data #>> '{stats,distance}', '') ~ '^[0-9]+([.][0-9]+)?$'
           THEN (cloud_saves.save_data #>> '{stats,distance}')::numeric ELSE 0 END,
-        COALESCE(NULLIF(cloud_saves.save_data->>'updatedAt', '')::timestamptz, cloud_saves.updated_at)
+        cloud_saves.updated_at
       )
       RETURNING user_id
     `, [auth.id, slot, serialized, incomingUpdatedAt]);
