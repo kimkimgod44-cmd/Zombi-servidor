@@ -1378,11 +1378,18 @@ app.post('/api/mail/claim', economyRateLimit, async (req, res) => {
       await client.query('ROLLBACK');
       return res.status(409).json({ error: 'Ese correo ya fue reclamado o no existe.' });
     }
-    const added = Number(m.rows[0].gold) || 0;
-    const u = await client.query('UPDATE users SET gold = gold + $1 WHERE id = $2 RETURNING gold', [added, auth.id]);
+    const added = Number(m.rows[0].gold);
+    if (!Number.isSafeInteger(added) || added < 0 || added > MAX_COIN_BALANCE) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'La recompensa de ese correo no es válida.' });
+    }
+    const u = await client.query(
+      'UPDATE users SET gold = COALESCE(gold, 0) + $1 WHERE id = $2 AND COALESCE(gold, 0) >= 0 AND COALESCE(gold, 0) <= $3 RETURNING gold',
+      [added, auth.id, MAX_COIN_BALANCE - added]
+    );
     if (!u.rows.length) {
       await client.query('ROLLBACK');
-      return res.status(404).json({ error: 'Cuenta no encontrada.' });
+      return res.status(409).json({ error: 'El saldo de Bolsa de Oro alcanzó su límite.' });
     }
     await client.query('COMMIT');
     return res.json({ success: true, added, gold: u.rows[0].gold });
