@@ -22,6 +22,7 @@ const { removeFriendRelation } = require('./server-friend-relations.cjs');
 const { normalizeMatchLedger, mergeMatchLedgers } = require('./server-match-ledger.cjs');
 const { saveMatchLedger } = require('./server-match-ledger-store.cjs');
 const { findAuthUser } = require('./server-auth-lookup.cjs');
+const { listFriendRelations } = require('./server-friends-query.cjs');
 require('dotenv').config();
 
 const app = express();
