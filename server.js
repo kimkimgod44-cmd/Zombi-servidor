@@ -348,7 +348,6 @@ function verifyPage(res, status, title, message) {
 // ========================================================
 
 const PLAYER_ID_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-const PLAYER_ID_RE = /^(?:CX-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}|CX-CAR0-LlNA--01)$/;
 async function newPlayerId() {
   const result = await pool.query("SELECT nextval('player_id_seq') AS n");
   const n = Number(result.rows[0].n);
@@ -889,7 +888,7 @@ app.post('/api/identity/claim', async (req, res) => {
       [auth.id]
     );
     const playerId = String(account.rows[0]?.player_id || '').trim();
-    if (!playerId || !PLAYER_ID_RE.test(playerId)) {
+    if (!isValidPlayerId(playerId)) {
       await client.query('ROLLBACK');
       return res.status(409).json({ success: false, error: 'La cuenta no tiene un ID de jugador vinculado.' });
     }
@@ -1500,6 +1499,7 @@ const globalHistory = []; // últimos 50 mensajes del chat global
 const pendingDuoInvites = new Map(); // invitaciones verificadas por cuenta, sala y TTL
 const { addPendingDuoInvite, consumePendingDuoInvite } = require('./server-duo-invites.cjs');
 const { sanitizePublicAchievements } = require('./server-achievements.cjs');
+const { isValidPlayerId } = require('./server-player-id.cjs');
 
 function roomCode() {
   const chars = PLAYER_ID_ALPHABET;
