@@ -2130,16 +2130,19 @@ wss.on('connection', (ws) => {
       return;
     }
     if (msg.type === 'revive_downed') {
+      if (!allowSocketAction(me, 'revive-downed', 4, 60_000)) return;
       if (!markPlayerDowned(me, msg)) return;
       broadcastRoom(room, { type: 'revive_downed', id: me.id, username: me.username, x: me.downedX, z: me.downedZ }, ws);
       return;
     }
     if (msg.type === 'revive_up') {
+      if (!allowSocketAction(me, 'revive-up', 6, 60_000)) return;
       clearPlayerDowned(me);
       broadcastRoom(room, { type: 'revive_up', id: me.id, username: me.username, x: me.x, z: me.z }, ws);
       return;
     }
     if (msg.type === 'revive_do') {
+      if (!allowSocketAction(me, 'revive-do', 4, 60_000)) return;
       const wanted = String(msg.target || '').trim().slice(0, 40).toLowerCase();
       if (!wanted) return;
       const matches = roomMembers(room).filter((p) => String(p.username || '').toLowerCase() === wanted);
