@@ -1499,6 +1499,7 @@ const globalHistory = []; // últimos 50 mensajes del chat global
 const pendingDuoInvites = new Map(); // invitaciones verificadas por cuenta, sala y TTL
 const { addPendingDuoInvite, consumePendingDuoInvite } = require('./server-duo-invites.cjs');
 const { sanitizePublicAchievements } = require('./server-achievements.cjs');
+const { sanitizeTeamSignal } = require('./server-team-signal.cjs');
 const { isValidPlayerId } = require('./server-player-id.cjs');
 
 function roomCode() {
@@ -2212,10 +2213,12 @@ wss.on('connection', (ws) => {
       return;
     }
 
-    // Avisos visuales y tácticos: se reenvían al resto de la sala.
+    // Avisos visuales y tácticos: solo se retransmiten campos permitidos y la identidad autenticada.
     if (['beacon_flare','radar_ping','tactical_ping','team_emote','vehicle_horn','zombie_eliminated'].includes(msg.type)) {
       if (!allowSocketAction(me, 'team-signal', 12, 5_000)) return;
-      broadcastRoom(room, { ...msg, id: me.id, username: me.username }, ws);
+      const signal = sanitizeTeamSignal(msg.type, msg, me.username);
+      if (!signal) return;
+      broadcastRoom(room, { ...signal, id: me.id, username: me.username }, ws);
       return;
     }
 
