@@ -26,6 +26,7 @@ const { findAuthUser } = require('./server-auth-lookup.cjs');
 const { listFriendRelations } = require('./server-friends-query.cjs');
 const { transferClanLeadership } = require('./server-clan-leave.cjs');
 const { duplicateFriendRequestMessage } = require('./server-friend-request-state.cjs');
+const { validateFriendResponse } = require('./server-friend-response.cjs');
 require('dotenv').config();
 
 const app = express();
@@ -1306,8 +1307,9 @@ app.post('/api/friends/respond', friendRateLimit, async (req, res) => {
   const auth = requireAuth(req, res);
   if (!auth) return;
   if (!requireDB(res)) return;
-  const from = String((req.body || {}).from || '');
-  const accept = !!(req.body || {}).accept;
+  const validation = validateFriendResponse(req.body || {});
+  if (!validation.ok) return res.status(400).json({ error: validation.error });
+  const { from, accept } = validation;
   try {
     const sender = await pool.query(
       'SELECT id FROM users WHERE lower(username) = lower($1) ORDER BY id LIMIT 2',
