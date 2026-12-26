@@ -1948,8 +1948,22 @@ wss.on('connection', (ws) => {
       return;
     }
     if (msg.type === 'clan_war_start') {
-      const out = JSON.stringify({ ...msg, user: me.username });
-      for (const w of clients.keys()) if (w !== ws && w.readyState === WebSocket.OPEN) w.send(out);
+      if (!me.authenticated || !dbReady || !Number.isSafeInteger(Number(me.accountId)) || Number(me.accountId) <= 0) return;
+      try {
+        const { listClanMemberAccountIds, isClanWarRecipient } = require('./server-clan-war.cjs');
+        const allowedIds = await listClanMemberAccountIds(pool, me.accountId);
+        if (!allowedIds.has(Number(me.accountId))) return;
+        const out = JSON.stringify({
+          type: 'clan_war_start',
+          rival: String(msg.rival || '').trim().slice(0, 80),
+          user: me.username
+        });
+        for (const [w, client] of clients) {
+          if (w.readyState === WebSocket.OPEN && isClanWarRecipient(client, allowedIds, ws, w)) w.send(out);
+        }
+      } catch (err) {
+        sendTo(ws, { type: 'clan_war_error', error: 'No se pudo verificar la membresía del clan.' });
+      }
       return;
     }
     // Logros públicos: se reenvían a la sala
