@@ -1077,6 +1077,7 @@ app.post('/api/shop/daily-claim', economyRateLimit, async (req, res) => {
       `UPDATE users SET coins = COALESCE(coins, 350) + $2, daily_claim = CURRENT_DATE
        WHERE id = $1
          AND (daily_claim IS NULL OR daily_claim < CURRENT_DATE)
+         AND COALESCE(coins, 350) >= 0
          AND COALESCE(coins, 350) <= $3
        RETURNING coins`,
       [auth.id, DAILY_COINS, MAX_COIN_BALANCE - DAILY_COINS]
