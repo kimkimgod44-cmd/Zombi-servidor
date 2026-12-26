@@ -686,7 +686,26 @@ app.post('/api/saves/cloud-save', saveRateLimit, async (req, res) => {
         save_data = EXCLUDED.save_data,
         updated_at = CURRENT_TIMESTAMP
       WHERE (
-        CASE WHEN COALESCE(EXCLUDED.save_data #>> '{horde,wave}', '') ~ '^[0-9]+
+        CASE WHEN COALESCE(EXCLUDED.save_data #>> '{horde,wave}', '') ~ '^[0-9]+$'
+          THEN (EXCLUDED.save_data #>> '{horde,wave}')::numeric ELSE 0 END,
+        CASE WHEN COALESCE(EXCLUDED.save_data #>> '{stats,kills}', '') ~ '^[0-9]+$'
+          THEN (EXCLUDED.save_data #>> '{stats,kills}')::numeric ELSE 0 END,
+        CASE WHEN COALESCE(EXCLUDED.save_data->>'playTime', '') ~ '^[0-9]+$'
+          THEN (EXCLUDED.save_data->>'playTime')::numeric ELSE 0 END,
+        CASE WHEN COALESCE(EXCLUDED.save_data #>> '{stats,distance}', '') ~ '^[0-9]+([.][0-9]+)?$'
+          THEN (EXCLUDED.save_data #>> '{stats,distance}')::numeric ELSE 0 END,
+        $4::timestamptz
+      ) >= (
+        CASE WHEN COALESCE(cloud_saves.save_data #>> '{horde,wave}', '') ~ '^[0-9]+$'
+          THEN (cloud_saves.save_data #>> '{horde,wave}')::numeric ELSE 0 END,
+        CASE WHEN COALESCE(cloud_saves.save_data #>> '{stats,kills}', '') ~ '^[0-9]+$'
+          THEN (cloud_saves.save_data #>> '{stats,kills}')::numeric ELSE 0 END,
+        CASE WHEN COALESCE(cloud_saves.save_data->>'playTime', '') ~ '^[0-9]+$'
+          THEN (cloud_saves.save_data->>'playTime')::numeric ELSE 0 END,
+        CASE WHEN COALESCE(cloud_saves.save_data #>> '{stats,distance}', '') ~ '^[0-9]+([.][0-9]+)?$'
+          THEN (cloud_saves.save_data #>> '{stats,distance}')::numeric ELSE 0 END,
+        COALESCE(NULLIF(cloud_saves.save_data->>'updatedAt', '')::timestamptz, cloud_saves.updated_at)
+      )
       RETURNING user_id
     `, [auth.id, slot, serialized, incomingUpdatedAt]);
     if (r.rowCount === 0) {
