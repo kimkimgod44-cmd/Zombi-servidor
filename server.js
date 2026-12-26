@@ -1258,7 +1258,13 @@ app.get('/api/clans/mine', async (req, res) => {
   if (!auth) return;
   if (!requireDB(res)) return;
   try {
-    const r = await pool.query('SELECT c.id, c.name, c.tag, c.level, c.buff, c.description AS desc FROM clan_members m JOIN clans c ON c.id = m.clan_id WHERE m.user_id = $1', [auth.id]);
+    const r = await pool.query(
+      `SELECT c.id, c.name, c.tag, c.level, c.max_members AS max, c.buff, c.description AS desc,
+              (SELECT COUNT(*) FROM clan_members cm WHERE cm.clan_id = c.id)::int AS count
+       FROM clan_members m JOIN clans c ON c.id = m.clan_id
+       WHERE m.user_id = $1`,
+      [auth.id]
+    );
     res.json({ clan: r.rows[0] || null });
   } catch (err) {
     res.status(500).json({ error: 'No se pudo cargar tu clan.' });
