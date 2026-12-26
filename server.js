@@ -33,6 +33,7 @@ app.set('trust proxy', 1); // Render está detrás de un proxy HTTPS.
 const apiRateLimit = createRateLimiter({ windowMs: 60_000, max: 300 });
 const authRateLimit = createRateLimiter({ windowMs: 15 * 60_000, max: 12 });
 const friendRateLimit = createRateLimiter({ windowMs: 60_000, max: 30 });
+const clanRateLimit = createRateLimiter({ windowMs: 60_000, max: 15 });
 const saveRateLimit = createRateLimiter({ windowMs: 60_000, max: 90 });
 const economyRateLimit = createRateLimiter({ windowMs: 60_000, max: 30 });
 const telemetryRateLimit = createRateLimiter({ windowMs: 60_000, max: 60 });
@@ -1130,7 +1131,7 @@ app.get('/api/clans', async (req, res) => {
   }
 });
 
-app.post('/api/clans', async (req, res) => {
+app.post('/api/clans', clanRateLimit, async (req, res) => {
   const auth = requireAuth(req, res);
   if (!auth) return;
   if (!requireDB(res)) return;
@@ -1164,7 +1165,7 @@ app.post('/api/clans', async (req, res) => {
   }
 });
 
-app.post('/api/clans/join', async (req, res) => {
+app.post('/api/clans/join', clanRateLimit, async (req, res) => {
   const auth = requireAuth(req, res);
   if (!auth) return;
   if (!requireDB(res)) return;
@@ -1201,7 +1202,7 @@ app.post('/api/clans/join', async (req, res) => {
   }
 });
 
-app.post('/api/clans/leave', async (req, res) => {
+app.post('/api/clans/leave', clanRateLimit, async (req, res) => {
   const auth = requireAuth(req, res);
   if (!auth) return;
   if (!requireDB(res)) return;
