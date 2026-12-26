@@ -2081,6 +2081,9 @@ wss.on('connection', (ws) => {
     if (msg.type === 'achievements') {
       const vr = me.room ? rooms.get(me.room) : null;
       if (!vr || !vr.members.has(ws)) return;
+      if (!allowSocketAction(me, 'achievement-summary', 4, 60_000)) {
+        return sendTo(ws, { type: 'achievement_error', error: 'Espera antes de volver a sincronizar tus logros.' });
+      }
       const payload = sanitizePublicAchievements(msg.payload, me.username, Date.now());
       if (!payload) return;
       broadcastRoom(vr, { type: 'achievements', from: me.username, payload }, ws);
