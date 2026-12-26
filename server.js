@@ -1260,6 +1260,8 @@ app.get('/api/friends', async (req, res) => {
     const r = await pool.query(
       `SELECT COALESCE(sender.username, fr.from_name) AS from_name,
               COALESCE(recipient.username, fr.to_name) AS to_name,
+              COALESCE(sender.player_id, '') AS from_id,
+              COALESCE(recipient.player_id, '') AS to_id,
               fr.status
        FROM friend_requests fr
        LEFT JOIN users sender ON sender.id = fr.from_user_id
