@@ -7,7 +7,8 @@ const SHOP_CATALOG = Object.freeze([
   Object.freeze({ id: 'toxic', name: 'Zona Biohazard', price: 180, category: 'banner', description: 'Verde militar con residuos tóxicos.', css: 'linear-gradient(120deg,#1d2b12,#6f9c2a)' }),
   Object.freeze({ id: 'void', name: 'Vacío Cósmico', price: 400, category: 'banner', description: 'Fondo oscuro con gradiente nebulosa profunda.', css: 'linear-gradient(120deg,#090a0f,#1b1f3a,#4c2b64)' }),
   Object.freeze({ id: 'ice', name: 'Escarcha Polar', price: 180, category: 'banner', description: 'Hielo glacial para un perfil gélido y táctico.', css: 'linear-gradient(120deg,#122430,#5f8fa8)' }),
-  Object.freeze({ id: 'nv_scope', name: 'Mira nocturna 3×', price: 350, category: 'gear', description: 'Desbloqueo de mira nocturna.', css: null })
+  Object.freeze({ id: 'nv', name: 'Mira nocturna 3×', price: 350, category: 'gear', description: 'Desbloqueo de mira nocturna.', css: null }),
+  Object.freeze({ id: 'sup', name: 'Silenciador universal', price: 250, category: 'gear', description: 'Desbloqueo del silenciador universal.', css: null })
 ]);
 
 const SHOP_PRICES = Object.freeze(Object.fromEntries(SHOP_CATALOG.map((item) => [item.id, item.price])));
