@@ -1,5 +1,6 @@
 const express = require('express');
 const { createRateLimiter } = require('./server-rate-limit.cjs');
+const { validateTelemetryEvent } = require('./telemetry-guard.cjs');
 const { validateLeaderboardSubmission, validateCloudSave } = require('./server-input-guards.cjs');
 const cors = require('cors');
 const http = require('http');
@@ -28,6 +29,7 @@ const authRateLimit = createRateLimiter({ windowMs: 15 * 60_000, max: 12 });
 const friendRateLimit = createRateLimiter({ windowMs: 60_000, max: 30 });
 const saveRateLimit = createRateLimiter({ windowMs: 60_000, max: 90 });
 const economyRateLimit = createRateLimiter({ windowMs: 60_000, max: 30 });
+const telemetryRateLimit = createRateLimiter({ windowMs: 60_000, max: 60 });
 const server = http.createServer(app);
 const port = process.env.PORT || 10000;
 
@@ -43,7 +45,15 @@ const RESEND_COOLDOWN_MS = 60 * 1000;        // no reenviar más de 1 vez por mi
 
 app.use(cors());
 app.use(express.json({ limit: '5mb' }));
-app.use('/api/', apiRateLimit); // las partidas guardadas pueden pesar más de 100 KB
+app.use('/api/', apiRateLimit);
+
+app.post('/api/telemetry', telemetryRateLimit, (req, res) => {
+  const result = validateTelemetryEvent(req.body);
+  if (!result.ok) return res.status(400).json({ error: result.error });
+  // Solo eventos y métricas agregables; nunca se registra cuenta, IP, texto libre ni contenido del juego.
+  console.info('[telemetry]', JSON.stringify(result.data));
+  return res.status(204).end();
+}); // las partidas guardadas pueden pesar más de 100 KB
 
 // ========================================================
 // 1. BASE DE DATOS GLOBAL: NEON POSTGRESQL (Tablas y Rankings)
