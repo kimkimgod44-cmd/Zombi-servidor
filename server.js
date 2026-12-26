@@ -16,6 +16,7 @@ const { checkRoomAdmission } = require('./server-ws-room.cjs');
 const { rebindDisconnectedSession, electRoomHost, buildRoomSnapshot } = require('./server-ws-session.cjs');
 const { acceptHostZombieSnapshot } = require('./server-ws-zombies.cjs');
 const { removeFriendRelation } = require('./server-friend-relations.cjs');
+const { findAuthUser } = require('./server-auth-lookup.cjs');
 require('dotenv').config();
 
 const app = express();
@@ -38,8 +39,9 @@ app.use(express.json({ limit: '5mb' })); // las partidas guardadas pueden pesar 
 // ========================================================
 // 1. BASE DE DATOS GLOBAL: NEON POSTGRESQL (Tablas y Rankings)
 // ========================================================
-const APP_DB_SCHEMA = process.env.DB_SCHEMA || 'dead_horizon_app';
-const pool = new Pool(createDatabaseConfig(process.env.DATABASE_URL, APP_DB_SCHEMA, !process.env.DB_SCHEMA));
+// Las cuentas existentes del proyecto viven en public. Otro esquema solo si se configura explícitamente.
+const APP_DB_SCHEMA = process.env.DB_SCHEMA || 'public';
+const pool = new Pool(createDatabaseConfig(process.env.DATABASE_URL, APP_DB_SCHEMA, false));
 
 // La API no debe escribir en una tabla users de otro formato.
 let dbReady = false;
@@ -85,6 +87,8 @@ async function initDB() {
       ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_expires_at TIMESTAMPTZ;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_sent_at TIMESTAMPTZ;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS player_id VARCHAR(20) UNIQUE;
+      CREATE SEQUENCE IF NOT EXISTS player_id_seq START WITH 4 INCREMENT BY 1;
+      SELECT setval('player_id_seq', GREATEST((SELECT last_value FROM player_id_seq), 3), (SELECT is_called FROM player_id_seq));
       ALTER TABLE users ALTER COLUMN email DROP NOT NULL;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS handle VARCHAR(16);
       CREATE UNIQUE INDEX IF NOT EXISTS users_handle_uq ON users (lower(handle)) WHERE handle IS NOT NULL;
@@ -169,17 +173,6 @@ async function initDB() {
       );
       ALTER TABLE friend_requests ADD COLUMN IF NOT EXISTS from_user_id INTEGER REFERENCES users(id) ON DELETE CASCADE;
       ALTER TABLE friend_requests ADD COLUMN IF NOT EXISTS to_user_id INTEGER REFERENCES users(id) ON DELETE CASCADE;
-      -- Backfill only when a legacy username identifies exactly one account.
-      UPDATE friend_requests fr SET from_user_id = u.id
-      FROM users u
-      WHERE fr.from_user_id IS NULL
-        AND lower(fr.from_name) = lower(u.username)
-        AND (SELECT COUNT(*) FROM users x WHERE lower(x.username) = lower(fr.from_name)) = 1;
-      UPDATE friend_requests fr SET to_user_id = u.id
-      FROM users u
-      WHERE fr.to_user_id IS NULL
-        AND lower(fr.to_name) = lower(u.username)
-        AND (SELECT COUNT(*) FROM users x WHERE lower(x.username) = lower(fr.to_name)) = 1;
       CREATE INDEX IF NOT EXISTS friend_requests_from_user_idx ON friend_requests (from_user_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS friend_requests_to_user_idx ON friend_requests (to_user_id, created_at DESC);
       ALTER TABLE users ADD COLUMN IF NOT EXISTS coins INTEGER DEFAULT 350;
@@ -322,11 +315,14 @@ function verifyPage(res, status, title, message) {
 // ========================================================
 
 const PLAYER_ID_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-const PLAYER_ID_RE = /^CX-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}$/;
-function newPlayerId() {
-  const b = crypto.randomBytes(8);
-  const chars = Array.from(b, (x) => PLAYER_ID_ALPHABET[x % PLAYER_ID_ALPHABET.length]).join('');
-  return `CX-${chars.slice(0, 4)}-${chars.slice(4)}`;
+const PLAYER_ID_RE = /^CX-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}(?:--\d{2,})?$/;
+async function newPlayerId() {
+  const result = await pool.query("SELECT nextval('player_id_seq') AS n");
+  const n = Number(result.rows[0].n);
+  if (!Number.isSafeInteger(n) || n < 4 || n > 9999) {
+    throw new Error('Se agotó el rango de ID públicos.');
+  }
+  return `CX-0000-${String(n).padStart(4, '0')}`;
 }
 
 const WELCOME_BG = 'https://kimkimgod44-cmd.github.io/dead-horizon/assets/bienvenida.jpg';
@@ -398,19 +394,18 @@ app.post('/api/auth/register', async (req, res) => {
 
   try {
     const taken = await pool.query(
-      'SELECT email, handle, username FROM users WHERE lower(email) = $1 OR lower(handle) = $2 OR lower(username) = $3 LIMIT 1',
+      'SELECT email, handle, username FROM users WHERE lower(email) = $1 OR lower(handle) IN ($2, $3) OR lower(username) IN ($2, $3) LIMIT 1',
       [email, handle.toLowerCase(), nick.toLowerCase()]
     );
     if (taken.rows.length) {
       const t = taken.rows[0];
       const what = t.email && t.email.toLowerCase() === email ? 'Ese Gmail ya está registrado.' :
-        t.handle && t.handle.toLowerCase() === handle.toLowerCase() ? 'Ese User ya está en uso.' : 'Ese Apodo ya está en uso.';
+        [t.handle, t.username].some((v) => v && v.toLowerCase() === handle.toLowerCase()) ? 'Ese User ya está en uso.' : 'Ese Apodo ya está en uso.';
       return res.status(409).json({ error: what + ' Elige otro.' });
     }
 
-    const givenId = typeof body.playerId === 'string' && PLAYER_ID_RE.test(body.playerId) ? body.playerId : null;
     const hash = await bcrypt.hash(password, 10);
-    let pid = givenId || newPlayerId();
+    let pid = await newPlayerId();
     let user = null;
     for (let attempt = 0; attempt < 5 && !user; attempt++) {
       try {
@@ -422,7 +417,7 @@ app.post('/api/auth/register', async (req, res) => {
         user = q.rows[0];
       } catch (err) {
         if (err.code === '23505' && String(err.constraint || '').includes('player_id')) {
-          pid = newPlayerId();
+          pid = await newPlayerId();
           continue;
         }
         throw err;
@@ -481,11 +476,7 @@ app.post('/api/auth/login', async (req, res) => {
   if (!requireDB(res)) return;
 
   try {
-    const q = await pool.query(
-      'SELECT * FROM users WHERE lower(handle) = lower($1) OR lower(email) = lower($1) LIMIT 1',
-      [ident]
-    );
-    const user = q.rows[0];
+    const user = await findAuthUser(pool, ident);
     if (!user || !user.password_hash) {
       return res.status(401).json({ error: 'User o contraseña incorrectos.' });
     }
