@@ -31,3 +31,9 @@ test('validates save progress metrics used by the conflict guard', () => {
     { stats: { distance: Infinity } }
   ]) assert.equal(validateCloudSave({ saveData }).ok, false);
 });
+
+test('rejects direct cloud writes to the protected statistics ledger slot', () => {
+  for (const slot of ['stats-ledger', 'STATS-LEDGER', 'match-ledger']) {
+    assert.equal(validateCloudSave({ slot, saveData: { stats: { kills: 1 } } }).ok, false);
+  }
+});
