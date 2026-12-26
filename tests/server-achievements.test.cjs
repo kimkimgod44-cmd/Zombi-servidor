@@ -4,17 +4,17 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { sanitizePublicAchievements } = require('../server-achievements.cjs');
 
-test('achievement summary uses authenticated username and allowlisted unique IDs', () => {
+test('achievement summary uses authenticated username and sanitized unique IDs', () => {
   const result = sanitizePublicAchievements({
     nick: 'Impersonated',
-    unlocked: ['streak3', 'unknown', 'streak3', 'streak25'],
+    unlocked: ['streak3', 'bad id', '<script>', 'streak3', 'a01'],
     total: 999,
     best: 999,
     updatedAt: 0
   }, 'VerifiedUser', 5000);
   assert.deepEqual(result, {
     nick: 'VerifiedUser',
-    unlocked: ['streak3', 'streak25'],
+    unlocked: ['streak3', 'a01'],
     total: 2,
     best: 25,
     updatedAt: 5000,
