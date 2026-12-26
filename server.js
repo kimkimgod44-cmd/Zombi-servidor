@@ -1,5 +1,7 @@
 const express = require('express');
 const { createRateLimiter } = require('./server-rate-limit.cjs');
+const { MAX_COIN_BALANCE, safeCoinCredit } = require('./shop-economy.cjs');
+const { SHOP_PRICES, SHOP_BANNERS, getPublicShopCatalog } = require('./shop-catalog.cjs');
 const { validateTelemetryEvent } = require('./telemetry-guard.cjs');
 const { normalizeRoomOptions } = require('./room-options.cjs');
 const { validateLeaderboardSubmission, validateCloudSave } = require('./server-input-guards.cjs');
@@ -960,11 +962,7 @@ app.post('/api/identity/claim', async (req, res) => {
 // ========================================================
 // TIENDA (monedas y artículos). Los precios viven SOLO en el servidor.
 // ========================================================
-const SHOP_PRICES = {
-  neon: 200, gold: 350, crimson: 250, toxic: 180, void: 400, ice: 180,
-  nv_scope: 350
-};
-const SHOP_BANNERS = new Set(['default', 'neon', 'gold', 'crimson', 'toxic', 'void', 'ice']);
+// El catálogo, los precios y los banners equipables comparten una sola definición.
 const DAILY_COINS = 100;
 
 async function shopState(userId) {
@@ -980,6 +978,12 @@ async function shopState(userId) {
     dailyClaimedToday: claimed
   };
 }
+
+// Catálogo público: los precios y nombres se sirven desde la definición autoritativa.
+app.get('/api/shop/catalog', (req, res) => {
+  res.set('Cache-Control', 'public, max-age=300');
+  res.json({ items: getPublicShopCatalog() });
+});
 
 // Estado de la tienda del jugador (monedas, artículos, banner)
 app.get('/api/shop/state', async (req, res) => {
@@ -1018,7 +1022,12 @@ app.post('/api/shop/buy', economyRateLimit, async (req, res) => {
       await client.query('ROLLBACK');
       return res.status(409).json({ error: 'Ya tienes este artículo.' });
     }
-    if (Number(account.rows[0].coins) < price) {
+    const currentCoins = Number(account.rows[0].coins);
+    if (safeCoinCredit(currentCoins, 0) === null) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'El saldo de la cuenta no es válido. Contacta con soporte.' });
+    }
+    if (currentCoins < price) {
       await client.query('ROLLBACK');
       return res.status(402).json({ error: 'No tienes suficientes monedas.' });
     }
@@ -1065,12 +1074,18 @@ app.post('/api/shop/daily-claim', economyRateLimit, async (req, res) => {
   if (!requireDB(res)) return;
   try {
     const r = await pool.query(
-      `UPDATE users SET coins = coins + $2, daily_claim = CURRENT_DATE
-       WHERE id = $1 AND (daily_claim IS NULL OR daily_claim < CURRENT_DATE)
+      `UPDATE users SET coins = COALESCE(coins, 350) + $2, daily_claim = CURRENT_DATE
+       WHERE id = $1
+         AND (daily_claim IS NULL OR daily_claim < CURRENT_DATE)
+         AND COALESCE(coins, 350) >= 0
+         AND COALESCE(coins, 350) <= $3
        RETURNING coins`,
-      [auth.id, DAILY_COINS]
+      [auth.id, DAILY_COINS, MAX_COIN_BALANCE - DAILY_COINS]
     );
-    if (!r.rows.length) return res.status(409).json({ error: 'Ya reclamaste las monedas de hoy.' });
+    if (!r.rows.length) return res.status(409).json({ error: 'Ya reclamaste las monedas de hoy o alcanzaste el saldo máximo.' });
+    if (safeCoinCredit(Number(r.rows[0].coins) - DAILY_COINS, DAILY_COINS) !== Number(r.rows[0].coins)) {
+      return res.status(500).json({ error: 'El saldo resultante no es válido.' });
+    }
     res.json({ success: true, coins: r.rows[0].coins, added: DAILY_COINS });
   } catch (err) {
     res.status(500).json({ error: 'No se pudo reclamar.' });
