@@ -4,6 +4,7 @@ const { MAX_COIN_BALANCE, safeCoinCredit } = require('./shop-economy.cjs');
 const { validateTelemetryEvent } = require('./telemetry-guard.cjs');
 const { normalizeRoomOptions } = require('./room-options.cjs');
 const { validateLeaderboardSubmission, validateCloudSave } = require('./server-input-guards.cjs');
+const { normalizeSaveTimestamp } = require('./server-save-timestamp.cjs');
 const cors = require('cors');
 const http = require('http');
 const crypto = require('crypto');
@@ -685,15 +686,15 @@ app.post('/api/saves/cloud-save', saveRateLimit, async (req, res) => {
   if (!requireDB(res)) return;
   const validation = validateCloudSave(req.body || {});
   if (!validation.ok) return res.status(400).json({ error: validation.error });
-  const { slot, serialized } = validation;
+  const { slot } = validation;
+  let serialized;
   let incomingUpdatedAt;
   try {
-    const parsedSave = JSON.parse(serialized);
-    const parsedTime = Date.parse(parsedSave.updatedAt);
-    if (!Number.isFinite(parsedTime)) {
-      return res.status(400).json({ error: 'La partida no contiene una fecha de actualización válida.' });
-    }
-    incomingUpdatedAt = new Date(parsedTime).toISOString();
+    const parsedSave = JSON.parse(validation.serialized);
+    const normalizedTime = normalizeSaveTimestamp(parsedSave, Date.now());
+    if (!normalizedTime.ok) return res.status(400).json({ error: normalizedTime.error });
+    serialized = normalizedTime.serialized;
+    incomingUpdatedAt = normalizedTime.updatedAt;
   } catch (_) {
     return res.status(400).json({ error: 'Los datos de la partida no son válidos.' });
   }
