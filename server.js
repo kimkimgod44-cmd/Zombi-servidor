@@ -314,7 +314,7 @@ function verifyPage(res, status, title, message) {
 // ========================================================
 
 const PLAYER_ID_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-const PLAYER_ID_RE = /^CX-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}(?:--\\d{2,})?$/;
+const PLAYER_ID_RE = /^CX-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}(?:--\d{2,})?$/;
 async function newPlayerId() {
   const result = await pool.query("SELECT nextval('player_id_seq') AS n");
   const suffix = String(Number(result.rows[0].n)).padStart(2, '0');
