@@ -38,8 +38,9 @@ app.use(express.json({ limit: '5mb' })); // las partidas guardadas pueden pesar 
 // ========================================================
 // 1. BASE DE DATOS GLOBAL: NEON POSTGRESQL (Tablas y Rankings)
 // ========================================================
-const APP_DB_SCHEMA = process.env.DB_SCHEMA || 'dead_horizon_app';
-const pool = new Pool(createDatabaseConfig(process.env.DATABASE_URL, APP_DB_SCHEMA, !process.env.DB_SCHEMA));
+// Las cuentas existentes del proyecto viven en public. Otro esquema solo si se configura explícitamente.
+const APP_DB_SCHEMA = process.env.DB_SCHEMA || 'public';
+const pool = new Pool(createDatabaseConfig(process.env.DATABASE_URL, APP_DB_SCHEMA, false));
 
 // La API no debe escribir en una tabla users de otro formato.
 let dbReady = false;
@@ -485,7 +486,12 @@ app.post('/api/auth/login', async (req, res) => {
       'SELECT * FROM users WHERE lower(handle) = lower($1) OR lower(email) = lower($1) LIMIT 1',
       [ident]
     );
-    const user = q.rows[0];
+    let user = q.rows[0];
+    if (!user) {
+      // También permite iniciar sesión con el apodo si identifica una sola cuenta.
+      const byNick = await pool.query('SELECT * FROM users WHERE lower(username) = lower($1) LIMIT 2', [ident]);
+      if (byNick.rows.length === 1) user = byNick.rows[0];
+    }
     if (!user || !user.password_hash) {
       return res.status(401).json({ error: 'User o contraseña incorrectos.' });
     }
