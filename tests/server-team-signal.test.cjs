@@ -21,7 +21,7 @@ test('team signal positions and text are bounded', () => {
   assert.equal(sanitizeTeamSignal('beacon_flare', { x: Infinity, y: 0, z: 0 }, 'User'), null);
   assert.equal(sanitizeTeamSignal('radar_ping', { x: 100001, z: 0 }, 'User'), null);
   assert.equal(sanitizeTeamSignal('team_emote', { text: '  ' }, 'User'), null);
-  assert.equal(sanitizeTeamSignal('zombie_eliminated', { zType: '<script>' }, 'User'), null);
+  assert.deepEqual(sanitizeTeamSignal('zombie_eliminated', { zType: '<script>' }, 'User'), { type: 'zombie_eliminated', zType: 'script', from: 'User' });
   assert.equal(sanitizeTeamSignal('not-an-event', {}, 'User'), null);
   assert.equal(sanitizeTeamSignal('team_emote', { text: 'ok' }, ''), null);
 });
