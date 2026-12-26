@@ -1982,11 +1982,15 @@ wss.on('connection', (ws) => {
     }
     if (msg.type === 'clan_war_start') {
       if (!allowSocketAction(me, 'clan-war-start', 2, 60_000)) return sendTo(ws, { type: 'clan_war_error', error: 'Espera antes de volver a enviar el aviso.' });
-      if (!me.authenticated || !dbReady || !Number.isSafeInteger(Number(me.accountId)) || Number(me.accountId) <= 0) return;
+      if (!me.authenticated || !dbReady || !Number.isSafeInteger(Number(me.accountId)) || Number(me.accountId) <= 0) {
+        return sendTo(ws, { type: 'clan_war_error', error: 'Inicia sesión con una cuenta que pertenezca a un clan.' });
+      }
       try {
         const { listClanMemberAccountIds, isClanWarRecipient } = require('./server-clan-war.cjs');
         const allowedIds = await listClanMemberAccountIds(pool, me.accountId);
-        if (!allowedIds.has(Number(me.accountId))) return;
+        if (!allowedIds.has(Number(me.accountId))) {
+          return sendTo(ws, { type: 'clan_war_error', error: 'No perteneces a un clan sincronizado.' });
+        }
         const out = JSON.stringify({
           type: 'clan_war_start',
           rival: String(msg.rival || '').trim().slice(0, 80),
