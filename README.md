@@ -77,6 +77,7 @@ POST /api/telemetry solo acepta eventos y categorías allowlisted, además de du
 - La salida del líder transfiere el liderazgo al miembro restante más antiguo. Si el clan queda vacío, se elimina dentro de la transacción.
 - El chat de clan y los avisos de guerra validan membresía por ID de cuenta en PostgreSQL, no por nombres ni listas del navegador. El chat funciona también fuera de una sala de partida, tiene límite de frecuencia y confirma al remitente solo después de validar la membresía.
 - La reconexión recupera una sola sesión desconectada por cuenta. Si una sesión antigua quedó registrada en varias salas, se limpia la membresía duplicada y se notifica el cierre de salas vacías.
+- Las invitaciones de dúo se guardan temporalmente por sala y pareja de IDs de cuenta; solo el destinatario de una invitación pendiente puede aceptarla dentro de 60 segundos.
 - La reanimación requiere que el objetivo tenga estado de jugador caído reciente y que el compañero esté cerca según la última posición recibida por el servidor. El tiempo de mantener pulsado sigue siendo una regla de interfaz, no una simulación autoritativa.
 
 ### Economía y guardados protegidos
