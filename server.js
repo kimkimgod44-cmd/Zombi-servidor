@@ -87,7 +87,7 @@ async function initDB() {
       ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_expires_at TIMESTAMPTZ;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_sent_at TIMESTAMPTZ;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS player_id VARCHAR(20) UNIQUE;
-      CREATE SEQUENCE IF NOT EXISTS player_id_seq START WITH 4 INCREMENT BY 1;
+      CREATE SEQUENCE IF NOT EXISTS player_id_seq START WITH 2 INCREMENT BY 1;
       ALTER TABLE users ALTER COLUMN email DROP NOT NULL;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS handle VARCHAR(16);
       CREATE UNIQUE INDEX IF NOT EXISTS users_handle_uq ON users (lower(handle)) WHERE handle IS NOT NULL;
@@ -317,10 +317,11 @@ const PLAYER_ID_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const PLAYER_ID_RE = /^CX-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}(?:--\d{2,})?$/;
 async function newPlayerId() {
   const result = await pool.query("SELECT nextval('player_id_seq') AS n");
-  const suffix = String(Number(result.rows[0].n)).padStart(2, '0');
-  const b = crypto.randomBytes(8);
-  const chars = Array.from(b, (x) => PLAYER_ID_ALPHABET[x % PLAYER_ID_ALPHABET.length]).join('');
-  return `CX-${chars.slice(0, 4)}-${chars.slice(4)}--${suffix}`;
+  const n = Number(result.rows[0].n);
+  if (!Number.isSafeInteger(n) || n < 2 || n > 9999) {
+    throw new Error('Se agotó el rango de ID públicos.');
+  }
+  return `CX-0000-${String(n).padStart(4, '0')}`;
 }
 
 const WELCOME_BG = 'https://kimkimgod44-cmd.github.io/dead-horizon/assets/bienvenida.jpg';
