@@ -45,3 +45,11 @@ test('login lookup skips the database for a blank identifier', async () => {
   assert.equal(await findAuthUser(pool, '  '), null);
   assert.equal(pool.calls.length, 0);
 });
+
+
+test('login lookup rejects identifiers that match multiple handles or emails', async () => {
+  const pool = fakePool([[{ id: 1, handle: 'same' }, { id: 2, email: 'same' }]]);
+  assert.equal(await findAuthUser(pool, 'same'), null);
+  assert.equal(pool.calls.length, 1);
+  assert.match(pool.calls[0].sql, /LIMIT 2/);
+});
