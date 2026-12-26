@@ -18,7 +18,11 @@ test('server prices and equipable banner IDs derive from the same catalog', () =
   assert.deepEqual(Object.keys(SHOP_PRICES).sort(), SHOP_CATALOG.map((item) => item.id).sort());
   assert.ok(SHOP_BANNERS.has('default'));
   assert.deepEqual([...SHOP_BANNERS].sort(), ['crimson', 'default', 'gold', 'ice', 'neon', 'toxic', 'void'].sort());
-  assert.equal(SHOP_BANNERS.has('nv_scope'), false);
+  assert.equal(SHOP_BANNERS.has('nv'), false);
+  assert.equal(SHOP_BANNERS.has('sup'), false);
+  assert.equal(SHOP_PRICES.nv, 350);
+  assert.equal(SHOP_PRICES.sup, 250);
+  assert.deepEqual(SHOP_CATALOG.filter((item) => item.category === 'gear').map((item) => item.id).sort(), ['nv', 'sup']);
 });
 
 test('public catalog returns presentation fields without exposing mutable internals', () => {
