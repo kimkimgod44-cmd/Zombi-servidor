@@ -95,3 +95,24 @@ test('rebind increments room revision and preserves the host slot without duplic
   assert.equal(clients.has(oldSocket), false);
   assert.equal(clients.get(newSocket).id, 'p_old');
 });
+
+test('one reconnect cannot attach the same socket to multiple stale rooms for one account', () => {
+  const olderSocket = sock(3), newerSocket = sock(3), newSocket = sock();
+  const olderClient = client(7, 'p_older', { room: 'ROOM1', disconnectedAt: 1000 });
+  const newerClient = client(7, 'p_newer', { room: 'ROOM2', disconnectedAt: 1500 });
+  const newClient = client(7, 'p_fresh');
+  const room1 = { code: 'ROOM1', host: 'p_older', members: new Set([olderSocket]), spectators: new Set(), watchers: new Set(), revision: 1 };
+  const room2 = { code: 'ROOM2', host: 'p_newer', members: new Set([newerSocket]), spectators: new Set(), watchers: new Set(), revision: 3 };
+  const clients = new Map([[olderSocket, olderClient], [newerSocket, newerClient], [newSocket, newClient]]);
+  const rooms = new Map([['ROOM1', room1], ['ROOM2', room2]]);
+  const result = rebindDisconnectedSession({ socket: newSocket, client: newClient, clients, rooms, now: 2000 });
+  assert.equal(result.room, room2);
+  assert.equal(newClient.room, 'ROOM2');
+  assert.equal(room2.members.has(newSocket), true);
+  assert.equal(room1.members.has(newSocket), false);
+  assert.equal(room1.members.has(olderSocket), true);
+  assert.equal(room2.members.has(newerSocket), false);
+  assert.equal(clients.has(olderSocket), true);
+  assert.equal(clients.has(newerSocket), false);
+  assert.equal(clients.get(newSocket).id, 'p_newer');
+});
