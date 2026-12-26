@@ -319,7 +319,7 @@ const PLAYER_ID_RE = /^CX-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}(?:--\d{2,})?$/;
 async function newPlayerId() {
   const result = await pool.query("SELECT nextval('player_id_seq') AS n");
   const n = Number(result.rows[0].n);
-  if (!Number.isSafeInteger(n) || n < 2 || n > 9999) {
+  if (!Number.isSafeInteger(n) || n < 4 || n > 9999) {
     throw new Error('Se agotó el rango de ID públicos.');
   }
   return `CX-0000-${String(n).padStart(4, '0')}`;
