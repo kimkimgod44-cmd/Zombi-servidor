@@ -1928,22 +1928,21 @@ wss.on('connection', (ws) => {
 
     // Clanes: chat y aviso de guerra llegan a todos los jugadores conectados
     if (msg.type === 'clan_chat') {
-      // solo llega a los miembros del mismo clan (según la base de datos)
-      let allowed = new Set();
+      // Solo cuentas autenticadas y miembros verificados por ID reciben el chat del clan.
+      if (!me.authenticated || !dbReady || !Number.isSafeInteger(Number(me.accountId)) || Number(me.accountId) <= 0) return;
       try {
-        if (process.env.DATABASE_URL && me.accountId) {
-          const r = await pool.query(
-            `SELECT u.username FROM clan_members m
-             JOIN clan_members m2 ON m2.clan_id = m.clan_id
-             JOIN users u ON u.id = m2.user_id
-             WHERE m.user_id = $1`, [me.accountId]);
-          allowed = new Set(r.rows.map((x) => String(x.username).toLowerCase()));
+        const { listClanMemberAccountIds } = require('./server-clan-war.cjs');
+        const allowedIds = await listClanMemberAccountIds(pool, me.accountId);
+        if (!allowedIds.has(Number(me.accountId))) return;
+        const text = String(msg.text || '').trim().slice(0, 240);
+        if (!text) return;
+        const out = JSON.stringify({ type: 'clan_chat', text, from: me.username, user: me.username });
+        for (const [w, c] of clients) {
+          if (w !== ws && w.readyState === WebSocket.OPEN && c.authenticated === true &&
+              allowedIds.has(Number(c.accountId))) w.send(out);
         }
-      } catch (e) { /* sin clan */ }
-      if (!allowed.size) return;
-      const out = JSON.stringify({ ...msg, from: me.username, user: me.username });
-      for (const [w, c] of clients) {
-        if (w !== ws && w.readyState === WebSocket.OPEN && allowed.has(String(c.username).toLowerCase())) w.send(out);
+      } catch (err) {
+        sendTo(ws, { type: 'clan_chat_error', error: 'No se pudo verificar la membresía del clan.' });
       }
       return;
     }
