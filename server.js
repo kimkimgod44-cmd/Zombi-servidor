@@ -30,6 +30,7 @@ const { transferClanLeadership } = require('./server-clan-leave.cjs');
 const { markPlayerDowned, clearPlayerDowned, canRevivePlayer } = require('./server-revive.cjs');
 const { duplicateFriendRequestMessage } = require('./server-friend-request-state.cjs');
 const { validateFriendResponse } = require('./server-friend-response.cjs');
+const { saveIdentityClaims } = require('./server-identity-claims.cjs');
 require('dotenv').config();
 
 const app = express();
@@ -902,13 +903,7 @@ app.post('/api/identity/claim', async (req, res) => {
       }
     }
 
-    await client.query('DELETE FROM identity_claims WHERE player_id = $1', [playerId]);
-    for (const [field, value] of Object.entries(fields)) {
-      await client.query(
-        'INSERT INTO identity_claims (player_id, field, value) VALUES ($1, $2, $3)',
-        [playerId, field, value]
-      );
-    }
+    await saveIdentityClaims(client, playerId, fields);
     await client.query('COMMIT');
     return res.json({ success: true });
   } catch (err) {
