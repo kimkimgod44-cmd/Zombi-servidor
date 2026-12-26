@@ -1498,6 +1498,7 @@ const MAX_ROOM = 8;
 const RECONNECT_GRACE_MS = 45_000;
 const globalHistory = []; // últimos 50 mensajes del chat global
 const pendingDuoInvites = new Map(); // invitaciones verificadas por cuenta, sala y TTL
+const { addPendingDuoInvite, consumePendingDuoInvite } = require('./server-duo-invites.cjs');
 
 function roomCode() {
   const chars = PLAYER_ID_ALPHABET;
@@ -2106,13 +2107,6 @@ wss.on('connection', (ws) => {
       }
 
       const now = Date.now();
-      for (const [key, invite] of pendingDuoInvites) {
-        if (!invite || now - invite.createdAt > 60_000) pendingDuoInvites.delete(key);
-      }
-      if (pendingDuoInvites.size > 5000) {
-        const oldest = pendingDuoInvites.keys().next().value;
-        if (oldest) pendingDuoInvites.delete(oldest);
-      }
 
       try {
         const friendship = await pool.query(
@@ -2132,14 +2126,13 @@ wss.on('connection', (ws) => {
             me.room !== target.room || !room.members.has(ws) || !room.members.has(targetWs)) return;
 
         if (msg.accepted === true) {
-          const key = `${room.code}:${Number(target.accountId)}:${Number(me.accountId)}`;
-          const pending = pendingDuoInvites.get(key);
-          if (!pending || pending.roomCode !== room.code ||
-              pending.fromId !== Number(target.accountId) || pending.toId !== Number(me.accountId) ||
-              now - pending.createdAt > 60_000) {
-            return sendTo(ws, { type: 'duo_invite_error', error: 'La invitación ya venció o no existe.' });
-          }
-          pendingDuoInvites.delete(key);
+          const consumed = consumePendingDuoInvite(pendingDuoInvites, {
+            roomCode: room.code,
+            fromId: Number(target.accountId),
+            toId: Number(me.accountId),
+            now
+          });
+          if (!consumed) return sendTo(ws, { type: 'duo_invite_error', error: 'La invitación ya venció o no existe.' });
           sendTo(targetWs, {
             type: 'duo_invite', from: me.username, to: target.username, accepted: true
           });
@@ -2149,13 +2142,13 @@ wss.on('connection', (ws) => {
           return;
         }
 
-        const key = `${room.code}:${Number(me.accountId)}:${Number(target.accountId)}`;
-        pendingDuoInvites.set(key, {
+        const stored = addPendingDuoInvite(pendingDuoInvites, {
           roomCode: room.code,
           fromId: Number(me.accountId),
           toId: Number(target.accountId),
-          createdAt: now
+          now
         });
+        if (!stored) return sendTo(ws, { type: 'duo_invite_error', error: 'No se pudo registrar la invitación.' });
         sendTo(targetWs, {
           type: 'duo_invite',
           from: me.username,
