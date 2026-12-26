@@ -2,7 +2,7 @@
 
 const POSITION_LIMIT = 100000;
 const cleanText = (value, max) => typeof value === 'string'
-  ? value.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, max)
+  ? value.replace(/[\u0000-\u001f\u007f<>&]/g, '').trim().slice(0, max)
   : '';
 
 function finitePosition(value) {
