@@ -1,6 +1,7 @@
 const express = require('express');
 const { createRateLimiter } = require('./server-rate-limit.cjs');
 const { MAX_COIN_BALANCE, safeCoinCredit } = require('./shop-economy.cjs');
+const { SHOP_PRICES, SHOP_BANNERS, getPublicShopCatalog } = require('./shop-catalog.cjs');
 const { validateTelemetryEvent } = require('./telemetry-guard.cjs');
 const { normalizeRoomOptions } = require('./room-options.cjs');
 const { validateLeaderboardSubmission, validateCloudSave } = require('./server-input-guards.cjs');
@@ -961,11 +962,7 @@ app.post('/api/identity/claim', async (req, res) => {
 // ========================================================
 // TIENDA (monedas y artículos). Los precios viven SOLO en el servidor.
 // ========================================================
-const SHOP_PRICES = {
-  neon: 200, gold: 350, crimson: 250, toxic: 180, void: 400, ice: 180,
-  nv_scope: 350
-};
-const SHOP_BANNERS = new Set(['default', 'neon', 'gold', 'crimson', 'toxic', 'void', 'ice']);
+// El catálogo, los precios y los banners equipables comparten una sola definición.
 const DAILY_COINS = 100;
 
 async function shopState(userId) {
@@ -981,6 +978,12 @@ async function shopState(userId) {
     dailyClaimedToday: claimed
   };
 }
+
+// Catálogo público: los precios y nombres se sirven desde la definición autoritativa.
+app.get('/api/shop/catalog', (req, res) => {
+  res.set('Cache-Control', 'public, max-age=300');
+  res.json({ items: getPublicShopCatalog() });
+});
 
 // Estado de la tienda del jugador (monedas, artículos, banner)
 app.get('/api/shop/state', async (req, res) => {
