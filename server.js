@@ -88,7 +88,7 @@ async function initDB() {
       ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_sent_at TIMESTAMPTZ;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS player_id VARCHAR(20) UNIQUE;
       CREATE SEQUENCE IF NOT EXISTS player_id_seq START WITH 4 INCREMENT BY 1;
-      SELECT setval('player_id_seq', GREATEST((SELECT last_value FROM player_id_seq), 3), true);
+      SELECT setval('player_id_seq', GREATEST((SELECT last_value FROM player_id_seq), 3), (SELECT is_called FROM player_id_seq));
       ALTER TABLE users ALTER COLUMN email DROP NOT NULL;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS handle VARCHAR(16);
       CREATE UNIQUE INDEX IF NOT EXISTS users_handle_uq ON users (lower(handle)) WHERE handle IS NOT NULL;
