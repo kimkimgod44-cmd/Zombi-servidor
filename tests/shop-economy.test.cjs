@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { MAX_COIN_BALANCE, safeCoinCredit } = require('../shop-economy.cjs');
+const { MAX_COIN_BALANCE, safeCoinCredit, getShopPrice } = require('../shop-economy.cjs');
 
 test('credits coins without exceeding PostgreSQL INTEGER maximum', () => {
   assert.equal(safeCoinCredit(350, 100), 450);
@@ -19,4 +19,13 @@ test('rejects negative, fractional, unsafe and non-finite balances', () => {
     assert.equal(safeCoinCredit(value, 1), null);
     assert.equal(safeCoinCredit(10, value), null);
   }
+});
+
+test('shop price lookup rejects inherited object properties', () => {
+  const prices = { neon: 200 };
+  assert.equal(getShopPrice(prices, 'neon'), 200);
+  assert.equal(getShopPrice(prices, 'constructor'), null);
+  assert.equal(getShopPrice(prices, 'toString'), null);
+  assert.equal(getShopPrice(prices, '__proto__'), null);
+  assert.equal(getShopPrice(prices, 'missing'), null);
 });
