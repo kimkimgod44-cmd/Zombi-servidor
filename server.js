@@ -25,6 +25,7 @@ const { saveMatchLedger } = require('./server-match-ledger-store.cjs');
 const { findAuthUser } = require('./server-auth-lookup.cjs');
 const { listFriendRelations } = require('./server-friends-query.cjs');
 const { transferClanLeadership } = require('./server-clan-leave.cjs');
+const { markPlayerDowned, clearPlayerDowned, canRevivePlayer } = require('./server-revive.cjs');
 const { duplicateFriendRequestMessage } = require('./server-friend-request-state.cjs');
 const { validateFriendResponse } = require('./server-friend-response.cjs');
 require('dotenv').config();
@@ -2128,15 +2129,28 @@ wss.on('connection', (ws) => {
       me.avatar = String(msg.avatar || '').slice(0, 16);
       return;
     }
-    if (msg.type === 'revive_downed' || msg.type === 'revive_up') {
-      broadcastRoom(room, { type: msg.type, id: me.id, username: me.username, x: Number(msg.x) || 0, z: Number(msg.z) || 0 }, ws);
+    if (msg.type === 'revive_downed') {
+      if (!markPlayerDowned(me, msg)) return;
+      broadcastRoom(room, { type: 'revive_downed', id: me.id, username: me.username, x: me.downedX, z: me.downedZ }, ws);
+      return;
+    }
+    if (msg.type === 'revive_up') {
+      clearPlayerDowned(me);
+      broadcastRoom(room, { type: 'revive_up', id: me.id, username: me.username, x: me.x, z: me.z }, ws);
       return;
     }
     if (msg.type === 'revive_do') {
-      const target = roomMembers(room).find((p) => p.username === String(msg.target || ''));
-      if (!target) return;
-      for (const w of room.members) {
-        if (clients.get(w) === target) sendTo(w, { type: 'revive_do', by: me.username });
+      const wanted = String(msg.target || '').trim().slice(0, 40).toLowerCase();
+      if (!wanted) return;
+      const matches = roomMembers(room).filter((p) => String(p.username || '').toLowerCase() === wanted);
+      if (matches.length !== 1) return;
+      const target = matches[0];
+      if (!canRevivePlayer(me, target, Date.now(), 3.4)) {
+        return sendTo(ws, { type: 'revive_error', error: 'Acércate a un compañero caído para poder revivirlo.' });
+      }
+      clearPlayerDowned(target);
+      for (const memberSocket of room.members) {
+        if (clients.get(memberSocket) === target) sendTo(memberSocket, { type: 'revive_do', by: me.username });
       }
       broadcastRoom(room, { type: 'revive_up', id: target.id, username: target.username }, ws);
       return;
