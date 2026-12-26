@@ -42,8 +42,6 @@ function rebindDisconnectedSession({ socket, client, clients, rooms, now = Date.
   if (!Number.isSafeInteger(accountId) || accountId <= 0) return null;
 
   // Una conexión nueva solo puede recuperar UNA sesión desconectada.
-  // Si una cuenta tenía varias pestañas/sesiones, no se debe insertar el mismo
-  // socket en varias salas (eso mezcla eventos y estado entre partidas).
   const candidates = Array.from(clients.entries())
     .filter(([oldSocket, oldClient]) =>
       oldSocket !== socket && oldClient && oldClient.authenticated &&
@@ -55,30 +53,47 @@ function rebindDisconnectedSession({ socket, client, clients, rooms, now = Date.
   if (!selected) return null;
 
   const [oldSocket, oldClient] = selected;
-  for (const key of ['id', 'room', 'friends', 'x', 'y', 'z', 'yaw', 'health', 'avatar', 'spectating', 'roomJoinedAt', 'stateSeq']) {
+  for (const key of ['id', 'friends', 'x', 'y', 'z', 'yaw', 'health', 'avatar', 'roomJoinedAt', 'stateSeq']) {
     if (oldClient[key] !== undefined) client[key] = oldClient[key];
   }
 
-  const resumedRoom = oldClient.room ? rooms.get(oldClient.room) || null : null;
+  const candidateRoom = oldClient.room ? rooms.get(oldClient.room) || null : null;
+  const resumedRoom = candidateRoom && candidateRoom.members?.has(oldSocket) ? candidateRoom : null;
+  client.room = resumedRoom ? resumedRoom.code : null;
+  client.spectating = null;
   if (oldClient.reconnectTimer) clearTimeout(oldClient.reconnectTimer);
 
+  const changedRooms = [];
+  const closedRooms = [];
   for (const room of rooms.values()) {
-    if (room.members?.delete(oldSocket)) {
+    const wasMember = room.members?.delete(oldSocket) || false;
+    const wasSpectator = room.spectators?.delete(oldSocket) || false;
+    const wasWatcher = room.watchers?.delete(oldSocket) || false;
+
+    if (room === resumedRoom && (wasMember || wasWatcher)) {
       room.members.add(socket);
-      room.revision = (Number(room.revision) || 0) + 1;
-      room.host = electRoomHost(room, clients, room.host);
+      if (wasWatcher) room.watchers.add(socket);
     }
-    if (room.spectators?.delete(oldSocket)) room.spectators.add(socket);
-    if (room.watchers?.delete(oldSocket)) room.watchers.add(socket);
+
+    if (wasMember || wasSpectator || wasWatcher) {
+      if (wasMember) {
+        room.revision = (Number(room.revision) || 0) + 1;
+        room.host = electRoomHost(room, clients, room.host);
+      }
+      if (room === resumedRoom) {
+        // El nuevo socket conserva exactamente una plaza de jugador.
+      } else if (room.members?.size === 0) {
+        closedRooms.push(room);
+        rooms.delete(room.code);
+      }
+      changedRooms.push(room);
+    }
   }
 
   clients.delete(oldSocket);
   client.disconnectedAt = null;
   client.reconnectTimer = null;
-  return {
-    room: resumedRoom,
-    replacedSockets: [oldSocket]
-  };
+  return { room: resumedRoom, changedRooms, closedRooms, replacedSockets: [oldSocket] };
 }
 
 module.exports = { rebindDisconnectedSession, electRoomHost, buildRoomSnapshot };
