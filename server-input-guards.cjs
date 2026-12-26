@@ -22,6 +22,19 @@ function validateCloudSave(input) {
   let serialized;
   try { serialized = JSON.stringify(input.saveData); } catch (e) { return { ok: false, error: 'El guardado no se puede procesar.' }; }
   if (serialized.length > 1_000_000) return { ok: false, error: 'El guardado supera el tamaño permitido.' };
+  const save = input.saveData;
+  const wave = save.horde?.wave;
+  const kills = save.stats?.kills;
+  const playTime = save.playTime;
+  const distance = save.stats?.distance;
+  const validCounter = (value, max) => value === undefined || value === null ||
+    (Number.isSafeInteger(Number(value)) && Number(value) >= 0 && Number(value) <= max);
+  const validDistance = (value) => value === undefined || value === null ||
+    (Number.isFinite(Number(value)) && Number(value) >= 0 && Number(value) <= 1_000_000_000_000);
+  if (!validCounter(wave, 1_000_000) || !validCounter(kills, 1_000_000_000) ||
+      !validCounter(playTime, 1_000_000_000) || !validDistance(distance)) {
+    return { ok: false, error: 'El progreso del guardado contiene valores no válidos.' };
+  }
   return { ok: true, slot, serialized };
 }
 
