@@ -41,10 +41,18 @@ test('PostgreSQL: leader leaving transfers leadership to the earliest remaining 
              (2, 10, '2026-01-02T00:00:00Z'),
              (3, 10, '2026-01-03T00:00:00Z')
     `);
-    await pool.query('BEGIN');
-    await pool.query('DELETE FROM clan_members WHERE user_id = $1 AND clan_id = $2', [1, 10]);
-    await transferClanLeadership(pool, 10, 1);
-    await pool.query('COMMIT');
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query('DELETE FROM clan_members WHERE user_id = $1 AND clan_id = $2', [1, 10]);
+      await transferClanLeadership(client, 10, 1);
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
     const result = await pool.query('SELECT leader_id FROM clans WHERE id = 10');
     assert.equal(result.rows[0].leader_id, 2);
   } finally {
