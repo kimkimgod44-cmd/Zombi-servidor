@@ -979,7 +979,7 @@ app.post('/api/shop/buy', economyRateLimit, async (req, res) => {
       await client.query('ROLLBACK');
       return res.status(409).json({ error: 'Ya tienes este artículo.' });
     }
-    const currentCoins = Number(account.rows[0].coins);
+    const currentCoins = account.rows[0].coins == null ? 350 : Number(account.rows[0].coins);
     if (safeCoinCredit(currentCoins, 0) === null) {
       await client.query('ROLLBACK');
       return res.status(409).json({ error: 'El saldo de la cuenta no es válido. Contacta con soporte.' });
@@ -989,7 +989,7 @@ app.post('/api/shop/buy', economyRateLimit, async (req, res) => {
       return res.status(402).json({ error: 'No tienes suficientes monedas.' });
     }
     const debit = await client.query(
-      'UPDATE users SET coins = coins - $2 WHERE id = $1 RETURNING coins',
+      'UPDATE users SET coins = COALESCE(coins, 350) - $2 WHERE id = $1 RETURNING coins',
       [auth.id, price]
     );
     await client.query('INSERT INTO shop_owned (user_id, item_id) VALUES ($1, $2)', [auth.id, itemId]);
