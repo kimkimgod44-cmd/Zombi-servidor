@@ -65,6 +65,7 @@ POST /api/telemetry solo acepta eventos y categorías allowlisted, además de du
 ### Despliegue y Neon
 
 1. Render backend Zombi-servidor: rama main, build npm install, start npm start.
+   - La API usa el esquema `public` por defecto (`DB_SCHEMA=public`) para conservar las cuentas existentes. Configura `DB_SCHEMA` con otro nombre solo si has creado y verificado expresamente un esquema alternativo; no cambies este valor para intentar reparar un login sin revisar antes dónde están las cuentas.
 2. Render frontend dead-horizon-web: rama main, despliegue estático automático.
 3. Comprueba GET /api/health y los logs de Render tras una prueba de login/guardado.
 4. **No ejecutar migraciones de Neon para estos cambios**: no se añadieron tablas ni índices. Se conservan los datos existentes.
