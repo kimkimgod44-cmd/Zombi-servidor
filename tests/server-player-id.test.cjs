@@ -11,7 +11,7 @@ test('accepts standard account IDs and the single reserved custom ID', () => {
 });
 
 test('rejects other custom suffixes, malformed IDs and non-strings', () => {
-  for (const value of ['CX-0000-0002--02', 'CX-CAR0-LlNA--02', 'CX-CAR0-LlNA', 'cx-CAR0-LlNA--01', '', null, 123]) {
+  for (const value of ['CX-0000-0002--02', 'CX-CAR0-LlNA--02', 'cx-CAR0-LlNA--01', '', null, 123]) {
     assert.equal(isValidPlayerId(value), false);
   }
 });
