@@ -2258,7 +2258,10 @@ wss.on('connection', (ws) => {
     }
 
     if (msg.type === 'chat') {
-      const text = String(msg.text || '').trim().slice(0, 120);
+      if (!allowSocketAction(me, 'room-chat', 10, 10_000)) return;
+      const text = typeof msg.text === 'string'
+        ? msg.text.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 120)
+        : '';
       if (!text) return;
       broadcastRoom(room, { type: 'chat_msg', id: me.id, username: me.username, avatar: me.avatar, text });
       return;
