@@ -2077,6 +2077,7 @@ wss.on('connection', (ws) => {
 
     // Regalos de inventario: solo el destinatario de esta misma sala los recibe.
     if (msg.type === 'ammo_gift' || msg.type === 'heal_gift') {
+      if (!allowSocketAction(me, 'team-gift', 4, 60_000)) return sendTo(ws, { type: 'team_gift_error', error: 'Has enviado demasiados suministros. Espera un momento.' });
       const targetId = typeof msg.targetId === 'string' ? msg.targetId.slice(0, 80) : '';
       const targetWs = Array.from(room.members).find((memberWs) => {
         const member = clients.get(memberWs);
@@ -2099,6 +2100,7 @@ wss.on('connection', (ws) => {
 
     // Avisos visuales y tácticos: se reenvían al resto de la sala.
     if (['beacon_flare','radar_ping','tactical_ping','team_emote','vehicle_horn','zombie_eliminated'].includes(msg.type)) {
+      if (!allowSocketAction(me, 'team-signal', 12, 5_000)) return;
       broadcastRoom(room, { ...msg, id: me.id, username: me.username }, ws);
       return;
     }
