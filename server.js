@@ -1972,7 +1972,7 @@ wss.on('connection', (ws) => {
         if (!text) return;
         const out = JSON.stringify({ type: 'clan_chat', text, from: me.username, user: me.username });
         for (const [w, c] of clients) {
-          if (w !== ws && w.readyState === WebSocket.OPEN && c.authenticated === true &&
+          if (w !== ws && w.readyState === WebSocket.OPEN && c && c.authenticated === true &&
               allowedIds.has(Number(c.accountId))) w.send(out);
         }
         sendTo(ws, { type: 'clan_chat_sent', from: me.username, text, sentAt: Date.now() });
