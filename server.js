@@ -1,6 +1,7 @@
 const express = require('express');
 const { createRateLimiter } = require('./server-rate-limit.cjs');
 const { validateTelemetryEvent } = require('./telemetry-guard.cjs');
+const { normalizeRoomOptions } = require('./room-options.cjs');
 const { validateLeaderboardSubmission, validateCloudSave } = require('./server-input-guards.cjs');
 const cors = require('cors');
 const http = require('http');
@@ -1522,6 +1523,11 @@ function broadcastRoomUpdate(room) {
     host: hostMe ? hostMe.username : '',
     hostId: hostMe ? hostMe.id : null,
     players: names,
+    mode: room.mode || 'cooperativo',
+    difficulty: room.difficulty || 'normal',
+    map: room.map || 'original',
+    started: !!room.started,
+    maxPlayers: MAX_ROOM,
     state: buildRoomSnapshot(room, clients)
   });
 }
@@ -1603,7 +1609,7 @@ function joinRoom(ws, room) {
     const players = roomPlayers(room);
     const hostMe = roomMembers(room).find((p) => p.id === room.host);
     const snapshot = buildRoomSnapshot(room, clients);
-    sendTo(ws, { type: 'room_joined', code: room.code, host: hostMe ? hostMe.username : me.username, hostId: room.host, players: players.map((p) => p.username), selfId: me.id, state: snapshot });
+    sendTo(ws, { type: 'room_joined', code: room.code, host: hostMe ? hostMe.username : me.username, hostId: room.host, players: players.map((p) => p.username), selfId: me.id, mode: room.mode || 'cooperativo', difficulty: room.difficulty || 'normal', map: room.map || 'original', started: !!room.started, maxPlayers: MAX_ROOM, state: snapshot });
     sendTo(ws, { type: 'init', selfId: me.id, players: players.filter((p) => p.id !== me.id), room: snapshot });
     return true;
   }
@@ -1619,7 +1625,7 @@ function joinRoom(ws, room) {
   const players = roomPlayers(room);
   const hostMe = roomMembers(room).find((p) => p.id === room.host);
   const snapshot = buildRoomSnapshot(room, clients);
-  sendTo(ws, { type: 'room_joined', code: room.code, host: hostMe ? hostMe.username : me.username, hostId: room.host, players: players.map((p) => p.username), selfId: me.id, state: snapshot });
+  sendTo(ws, { type: 'room_joined', code: room.code, host: hostMe ? hostMe.username : me.username, hostId: room.host, players: players.map((p) => p.username), selfId: me.id, mode: room.mode || 'cooperativo', difficulty: room.difficulty || 'normal', map: room.map || 'original', started: !!room.started, maxPlayers: MAX_ROOM, state: snapshot });
   sendTo(ws, { type: 'init', selfId: me.id, players: players.filter((p) => p.id !== me.id), room: snapshot });
   const joinedPayload = { type: 'player_joined', player: {
     id: me.id, username: me.username,
@@ -1652,6 +1658,11 @@ wss.on('connection', (ws) => {
     const me = clients.get(ws);
     if (!me) return;
     if (!me.joined && msg.type !== 'join' && msg.type !== 'ping') return;
+    if (msg.type === 'ping') {
+      const t = Number(msg.t);
+      if (Number.isSafeInteger(t) && t > 0) sendTo(ws, { type: 'pong', t });
+      return;
+    }
 
     if (msg.type === 'join') {
       // Una conexión solo puede fijar su identidad una vez.
@@ -1790,13 +1801,28 @@ wss.on('connection', (ws) => {
     if (msg.type === 'room_list') {
       const list = Array.from(rooms.values())
         .filter((r) => r.members.size > 0)
-        .map((r) => ({ code: r.code, count: r.members.size, names: roomMembers(r).map((p) => p.username).slice(0, 8) }));
+        .map((r) => {
+          const members = roomMembers(r);
+          const host = members.find((p) => p.id === r.host);
+          return {
+            code: r.code,
+            count: r.members.size,
+            names: members.map((p) => p.username).slice(0, MAX_ROOM),
+            host: host ? host.username : '—',
+            mode: r.mode || 'cooperativo',
+            difficulty: r.difficulty || 'normal',
+            map: r.map || 'original',
+            started: !!r.started,
+            maxPlayers: MAX_ROOM
+          };
+        });
       sendTo(ws, { type: 'room_list', rooms: list });
       return;
     }
 
     if (msg.type === 'room_create') {
-      const room = { code: roomCode(), host: me.id, members: new Set(), spectators: new Set(), watchers: new Set(), started: false, revision: 1, zombies: [], zombieSeq: 0, zombieUpdatedAt: 0, createdAt: Date.now() };
+      const options = normalizeRoomOptions({ map: msg.map, difficulty: msg.difficulty });
+      const room = { code: roomCode(), host: me.id, ...options, members: new Set(), spectators: new Set(), watchers: new Set(), started: false, revision: 1, zombies: [], zombieSeq: 0, zombieUpdatedAt: 0, createdAt: Date.now() };
       rooms.set(room.code, room);
       joinRoom(ws, room);
       return;
@@ -1925,7 +1951,7 @@ wss.on('connection', (ws) => {
       room.started = true;
       room.revision = (Number(room.revision) || 0) + 1;
       const state = buildRoomSnapshot(room, clients);
-      broadcastRoom(room, { type: 'room_started', code: room.code, by: me.username, members: roomMembers(room).map((p) => p.username), state });
+      broadcastRoom(room, { type: 'room_started', code: room.code, by: me.username, members: roomMembers(room).map((p) => p.username), mode: room.mode || 'cooperativo', difficulty: room.difficulty || 'normal', map: room.map || 'original', started: true, maxPlayers: MAX_ROOM, state });
       return;
     }
 
