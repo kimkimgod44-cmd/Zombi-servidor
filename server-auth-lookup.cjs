@@ -6,10 +6,11 @@ async function findAuthUser(pool, identifier) {
   if (!ident) return null;
 
   const primary = await pool.query(
-    'SELECT * FROM users WHERE lower(handle) = lower($1) OR lower(email) = lower($1) LIMIT 1',
+    'SELECT * FROM users WHERE lower(handle) = lower($1) OR lower(email) = lower($1) LIMIT 2',
     [ident]
   );
-  if (primary.rows.length) return primary.rows[0];
+  if (primary.rows.length === 1) return primary.rows[0];
+  if (primary.rows.length > 1) return null;
 
   const nickname = await pool.query(
     'SELECT * FROM users WHERE lower(username) = lower($1) LIMIT 2',
