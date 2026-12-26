@@ -71,9 +71,25 @@ POST /api/telemetry solo acepta eventos y categorías allowlisted, además de du
 4. **No ejecutar migraciones de Neon para estos cambios**: no se añadieron tablas ni índices. Se conservan los datos existentes.
 5. No copiar .env, DATABASE_URL, JWT_SECRET ni credenciales a issues, README o chat.
 
+### Clanes, chat y reconexión
+
+- La pantalla del juego usa GET /api/clans y GET /api/clans/mine; crear, unirse y salir requieren sesión autenticada.
+- La salida del líder transfiere el liderazgo al miembro restante más antiguo. Si el clan queda vacío, se elimina dentro de la transacción.
+- El chat de clan y los avisos de guerra validan membresía por ID de cuenta en PostgreSQL, no por nombres ni listas del navegador. El chat funciona también fuera de una sala de partida, tiene límite de frecuencia y confirma al remitente solo después de validar la membresía.
+- La reconexión recupera una sola sesión desconectada por cuenta. Si una sesión antigua quedó registrada en varias salas, se limpia la membresía duplicada y se notifica el cierre de salas vacías.
+- La reanimación requiere que el objetivo tenga estado de jugador caído reciente y que el compañero esté cerca según la última posición recibida por el servidor. El tiempo de mantener pulsado sigue siendo una regla de interfaz, no una simulación autoritativa.
+
+### Economía y guardados protegidos
+
+- GET /api/shop/catalog expone el catálogo; las compras y el equipamiento de banners se validan en el servidor.
+- POST /api/shop/daily-claim concede las monedas diarias una vez por fecha del servidor. POST /api/gold/spend descuenta oro con una actualización atómica y rechaza cantidades inválidas o saldos insuficientes.
+- Los saldos de monedas/oro se protegen contra valores negativos y desbordamientos del entero PostgreSQL. Las compras de cofres y recompensas de partida que sigan dependiendo del monedero local no son economía autoritativa del servidor.
+- El espacio stats-ledger está reservado para la ruta de combinación protegida; el guardado genérico no puede sobrescribirlo.
+- Las fechas de guardado futuras enviadas por el dispositivo se normalizan al reloj del servidor antes de serializar y comparar conflictos.
+
 ### Pruebas
 
-Ejecuta node --test tests/*.test.cjs en el backend. Los tests cubren límites de frecuencia, validación de guardados y minimización de telemetría. Las pruebas de concurrencia contra Neon y las pruebas de cliente real siguen siendo manuales.
+Ejecuta node --test tests/*.test.cjs en el backend. Los tests cubren autenticación, amigos, clanes, sesiones WebSocket, límites de frecuencia, economía, validación de guardados y telemetría. Las pruebas con las cuentas reales de Neon y los clientes Android/Chrome siguen siendo manuales.
 ### Salas cooperativas
 
 - La lista pública de salas devuelve modo cooperativo, dificultad, mapa, anfitrión, estado, capacidad y nombres de jugadores.
