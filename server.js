@@ -24,6 +24,7 @@ const { normalizeMatchLedger, mergeMatchLedgers } = require('./server-match-ledg
 const { saveMatchLedger } = require('./server-match-ledger-store.cjs');
 const { findAuthUser } = require('./server-auth-lookup.cjs');
 const { listFriendRelations } = require('./server-friends-query.cjs');
+const { transferClanLeadership } = require('./server-clan-leave.cjs');
 const { duplicateFriendRequestMessage } = require('./server-friend-request-state.cjs');
 require('dotenv').config();
 
@@ -1222,18 +1223,7 @@ app.post('/api/clans/leave', async (req, res) => {
       return res.status(409).json({ error: 'La membresía cambió. Actualiza el clan e inténtalo de nuevo.' });
     }
     // Si sale el líder, transfiere el liderazgo al miembro más antiguo que permanece.
-    await client.query(
-      `UPDATE clans c
-       SET leader_id = (
-         SELECT m.user_id FROM clan_members m
-         WHERE m.clan_id = c.id
-         ORDER BY m.joined_at ASC NULLS LAST, m.user_id ASC
-         LIMIT 1
-       )
-       WHERE c.id = $1 AND c.leader_id = $2
-         AND EXISTS (SELECT 1 FROM clan_members m WHERE m.clan_id = c.id)`,
-      [clanId, auth.id]
-    );
+    await transferClanLeadership(client, clanId, auth.id);
     // La limpieza ocurre dentro de la misma transacción que la salida.
     await client.query(
       'DELETE FROM clans c WHERE c.id = $1 AND NOT EXISTS (SELECT 1 FROM clan_members m WHERE m.clan_id = c.id)',
