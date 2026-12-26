@@ -1499,6 +1499,7 @@ const RECONNECT_GRACE_MS = 45_000;
 const globalHistory = []; // últimos 50 mensajes del chat global
 const pendingDuoInvites = new Map(); // invitaciones verificadas por cuenta, sala y TTL
 const { addPendingDuoInvite, consumePendingDuoInvite } = require('./server-duo-invites.cjs');
+const { sanitizePublicAchievements } = require('./server-achievements.cjs');
 
 function roomCode() {
   const chars = PLAYER_ID_ALPHABET;
@@ -2076,10 +2077,13 @@ wss.on('connection', (ws) => {
     }
 
     // Clanes: chat y aviso de guerra llegan a todos los jugadores conectados
-    // Logros públicos: se reenvían a la sala
+    // Resumen cosmético de logros: sanitizado y vinculado al usuario autenticado.
     if (msg.type === 'achievements') {
       const vr = me.room ? rooms.get(me.room) : null;
-      if (vr) broadcastRoom(vr, { type: 'achievements', from: me.username, payload: msg.payload }, ws);
+      if (!vr || !vr.members.has(ws)) return;
+      const payload = sanitizePublicAchievements(msg.payload, me.username, Date.now());
+      if (!payload) return;
+      broadcastRoom(vr, { type: 'achievements', from: me.username, payload }, ws);
       return;
     }
 
