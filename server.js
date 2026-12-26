@@ -1892,7 +1892,7 @@ wss.on('connection', (ws) => {
     }
 
     const room = me.room ? rooms.get(me.room) : null;
-    if (!room) return; // sin sala no hay sincronización
+    if (!room || !room.members.has(ws)) return; // solo miembros actuales pueden sincronizar la sala
 
     // Solo el anfitrión puede publicar el estado autoritativo de infectados.
     // El servidor valida y conserva la última instantánea para entradas y reconexiones.
@@ -1924,7 +1924,7 @@ wss.on('connection', (ws) => {
 
     // Iniciar partida: avisa a todos los de la sala (aunque sea un solo jugador)
     if (msg.type === 'room_start') {
-      if (room.host !== me.id || me.disconnectedAt) {
+      if (room.host !== me.id || me.disconnectedAt || !room.members.has(ws)) {
         return sendTo(ws, { type: 'room_error', error: 'Solo el anfitrión actual puede iniciar la partida.' });
       }
       room.started = true;
