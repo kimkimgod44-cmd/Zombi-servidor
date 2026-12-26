@@ -1,6 +1,6 @@
 const express = require('express');
 const { createRateLimiter } = require('./server-rate-limit.cjs');
-const { MAX_COIN_BALANCE, safeCoinCredit } = require('./shop-economy.cjs');
+const { MAX_COIN_BALANCE, safeCoinCredit, getShopPrice } = require('./shop-economy.cjs');
 const { validateTelemetryEvent } = require('./telemetry-guard.cjs');
 const { normalizeRoomOptions } = require('./room-options.cjs');
 const { validateLeaderboardSubmission, validateCloudSave } = require('./server-input-guards.cjs');
@@ -964,8 +964,8 @@ app.post('/api/shop/buy', economyRateLimit, async (req, res) => {
   if (!auth) return;
   if (!requireDB(res)) return;
   const itemId = String((req.body || {}).itemId || '');
-  const price = SHOP_PRICES[itemId];
-  if (price === undefined) return res.status(400).json({ error: 'Ese artículo no está en la tienda.' });
+  const price = getShopPrice(SHOP_PRICES, itemId);
+  if (price === null) return res.status(400).json({ error: 'Ese artículo no está en la tienda.' });
   let client;
   try {
     client = await pool.connect();
