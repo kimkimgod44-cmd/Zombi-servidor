@@ -30,4 +30,6 @@ test('team signal text strips control characters and caps length', () => {
   const result = sanitizeTeamSignal('team_emote', { text: 'a\nb'.repeat(30) }, 'User');
   assert.equal(result.text.length, 48);
   assert.equal(result.text.includes('\n'), false);
+  const plain = sanitizeTeamSignal('team_emote', { text: '<img>& alerta' }, 'User');
+  assert.equal(plain.text, 'img alerta');
 });
