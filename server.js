@@ -1947,8 +1947,9 @@ wss.on('connection', (ws) => {
     const room = me.room ? rooms.get(me.room) : null;
     if (!room) return; // sin sala no hay sincronización
 
-    // Solo el anfitrión puede publicar el estado autoritativo de infectados.
-    // El servidor valida y conserva la última instantánea para entradas y reconexiones.
+    // El anfitrión publica la instantánea de infectados; el servidor solo valida su
+    // forma/límites y la retransmite. Esto NO es simulación autoritativa ni verifica bajas.
+    // La instantánea se conserva para entradas y reconexiones de la sala.
     if (msg.type === 'zombie_state') {
       const accepted = acceptHostZombieSnapshot(room, me.id, msg.z, Date.now());
       if (!accepted) return;
