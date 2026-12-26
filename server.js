@@ -18,7 +18,7 @@ const { findUniqueSocketRecipient } = require('./server-ws-routing.cjs');
 const { checkRoomAdmission } = require('./server-ws-room.cjs');
 const { createSocketRateLimiter } = require('./server-ws-rate-limit.cjs');
 const { rebindDisconnectedSession, electRoomHost, buildRoomSnapshot } = require('./server-ws-session.cjs');
-const { acceptHostZombieSnapshot } = require('./server-ws-zombies.cjs');
+const { acceptHostZombieSnapshot, sanitizeZombieSnapshot } = require('./server-ws-zombies.cjs');
 const { removeFriendRelation } = require('./server-friend-relations.cjs');
 const { normalizeMatchLedger, mergeMatchLedgers } = require('./server-match-ledger.cjs');
 const { saveMatchLedger } = require('./server-match-ledger-store.cjs');
@@ -1897,8 +1897,10 @@ wss.on('connection', (ws) => {
 
     // Instantánea de infectados cercanos (solo se reenvía a quien la pidió)
     if (msg.type === 'spec_zombies') {
-      if (!room.watchers.size || !Array.isArray(msg.z)) return;
-      const payload = JSON.stringify({ type: 'spec_zombies', id: me.id, z: msg.z.slice(0, 40) });
+      if (!room.watchers.size) return;
+      const zombies = sanitizeZombieSnapshot(msg.z);
+      if (!zombies) return;
+      const payload = JSON.stringify({ type: 'spec_zombies', id: me.id, z: zombies });
       for (const w of room.watchers) if (w !== ws && w.readyState === WebSocket.OPEN) w.send(payload);
       return;
     }
