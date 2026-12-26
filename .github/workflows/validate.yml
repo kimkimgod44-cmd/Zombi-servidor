@@ -9,13 +9,31 @@ on:
 jobs:
   syntax:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: dead_horizon_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d dead_horizon_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      POSTGRES_TEST_URL: postgresql://postgres:postgres@localhost:5432/dead_horizon_test
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Run database and server input guard tests
-        run: node --test tests/*.test.cjs
+      - name: Install backend dependencies
+        run: npm install --ignore-scripts --no-audit --no-fund
+      - name: Run complete backend and PostgreSQL integration tests
+        run: npm test
       - name: Check JWT guard syntax
         run: node --check jwt-secret-guard.cjs
       - name: Check backend syntax

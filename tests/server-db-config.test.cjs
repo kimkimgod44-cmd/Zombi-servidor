@@ -2,6 +2,11 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createDatabaseConfig, normalizeDatabaseUrl } = require('../server-db-config.cjs');
 
+test('defaults to the existing public schema without a duplicate fallback', () => {
+  const config = createDatabaseConfig('postgresql://example.invalid/db');
+  assert.equal(config.options, '-c search_path=public');
+});
+
 test('uses a dedicated schema and verifies PostgreSQL TLS', () => {
   const config = createDatabaseConfig('postgresql://example.invalid/db?sslmode=require', 'dead_horizon_stage');
   assert.equal(new URL(config.connectionString).searchParams.get('sslmode'), 'verify-full');

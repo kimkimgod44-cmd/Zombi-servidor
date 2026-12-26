@@ -1,8 +1,12 @@
 const express = require('express');
 const { createRateLimiter } = require('./server-rate-limit.cjs');
+const { MAX_COIN_BALANCE, safeCoinCredit, getShopPrice } = require('./shop-economy.cjs');
+const { validateCurrencySpend } = require('./server-currency.cjs');
+const { SHOP_PRICES, SHOP_BANNERS, getPublicShopCatalog } = require('./shop-catalog.cjs');
 const { validateTelemetryEvent } = require('./telemetry-guard.cjs');
 const { normalizeRoomOptions } = require('./room-options.cjs');
 const { validateLeaderboardSubmission, validateCloudSave } = require('./server-input-guards.cjs');
+const { normalizeSaveTimestamp } = require('./server-save-timestamp.cjs');
 const cors = require('cors');
 const http = require('http');
 const crypto = require('crypto');
@@ -16,11 +20,19 @@ const { createDatabaseConfig } = require('./server-db-config.cjs');
 const { resolveSocketIdentity } = require('./server-ws-auth.cjs');
 const { findUniqueSocketRecipient } = require('./server-ws-routing.cjs');
 const { checkRoomAdmission } = require('./server-ws-room.cjs');
+const { createSocketRateLimiter } = require('./server-ws-rate-limit.cjs');
 const { rebindDisconnectedSession, electRoomHost, buildRoomSnapshot } = require('./server-ws-session.cjs');
-const { acceptHostZombieSnapshot } = require('./server-ws-zombies.cjs');
+const { acceptHostZombieSnapshot, sanitizeZombieSnapshot } = require('./server-ws-zombies.cjs');
 const { removeFriendRelation } = require('./server-friend-relations.cjs');
 const { normalizeMatchLedger, mergeMatchLedgers } = require('./server-match-ledger.cjs');
+const { saveMatchLedger } = require('./server-match-ledger-store.cjs');
 const { findAuthUser } = require('./server-auth-lookup.cjs');
+const { listFriendRelations } = require('./server-friends-query.cjs');
+const { transferClanLeadership } = require('./server-clan-leave.cjs');
+const { markPlayerDowned, clearPlayerDowned, canRevivePlayer } = require('./server-revive.cjs');
+const { duplicateFriendRequestMessage } = require('./server-friend-request-state.cjs');
+const { validateFriendResponse } = require('./server-friend-response.cjs');
+const { saveIdentityClaims } = require('./server-identity-claims.cjs');
 require('dotenv').config();
 
 const app = express();
@@ -28,6 +40,7 @@ app.set('trust proxy', 1); // Render está detrás de un proxy HTTPS.
 const apiRateLimit = createRateLimiter({ windowMs: 60_000, max: 300 });
 const authRateLimit = createRateLimiter({ windowMs: 15 * 60_000, max: 12 });
 const friendRateLimit = createRateLimiter({ windowMs: 60_000, max: 30 });
+const clanRateLimit = createRateLimiter({ windowMs: 60_000, max: 15 });
 const saveRateLimit = createRateLimiter({ windowMs: 60_000, max: 90 });
 const economyRateLimit = createRateLimiter({ windowMs: 60_000, max: 30 });
 const telemetryRateLimit = createRateLimiter({ windowMs: 60_000, max: 60 });
@@ -335,7 +348,6 @@ function verifyPage(res, status, title, message) {
 // ========================================================
 
 const PLAYER_ID_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-const PLAYER_ID_RE = /^CX-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}(?:--\d{2,})?$/;
 async function newPlayerId() {
   const result = await pool.query("SELECT nextval('player_id_seq') AS n");
   const n = Number(result.rows[0].n);
@@ -676,15 +688,15 @@ app.post('/api/saves/cloud-save', saveRateLimit, async (req, res) => {
   if (!requireDB(res)) return;
   const validation = validateCloudSave(req.body || {});
   if (!validation.ok) return res.status(400).json({ error: validation.error });
-  const { slot, serialized } = validation;
+  const { slot } = validation;
+  let serialized;
   let incomingUpdatedAt;
   try {
-    const parsedSave = JSON.parse(serialized);
-    const parsedTime = Date.parse(parsedSave.updatedAt);
-    if (!Number.isFinite(parsedTime)) {
-      return res.status(400).json({ error: 'La partida no contiene una fecha de actualización válida.' });
-    }
-    incomingUpdatedAt = new Date(parsedTime).toISOString();
+    const parsedSave = JSON.parse(validation.serialized);
+    const normalizedTime = normalizeSaveTimestamp(parsedSave, Date.now());
+    if (!normalizedTime.ok) return res.status(400).json({ error: normalizedTime.error });
+    serialized = normalizedTime.serialized;
+    incomingUpdatedAt = normalizedTime.updatedAt;
   } catch (_) {
     return res.status(400).json({ error: 'Los datos de la partida no son válidos.' });
   }
@@ -715,7 +727,7 @@ app.post('/api/saves/cloud-save', saveRateLimit, async (req, res) => {
           THEN (cloud_saves.save_data->>'playTime')::numeric ELSE 0 END,
         CASE WHEN COALESCE(cloud_saves.save_data #>> '{stats,distance}', '') ~ '^[0-9]+([.][0-9]+)?$'
           THEN (cloud_saves.save_data #>> '{stats,distance}')::numeric ELSE 0 END,
-        COALESCE(NULLIF(cloud_saves.save_data->>'updatedAt', '')::timestamptz, cloud_saves.updated_at)
+        cloud_saves.updated_at
       )
       RETURNING user_id
     `, [auth.id, slot, serialized, incomingUpdatedAt]);
@@ -796,67 +808,20 @@ app.post('/api/saves/match-ledger', saveRateLimit, async (req, res) => {
     return res.status(401).json({ error: 'La sesión no identifica una cuenta válida.' });
   }
 
-  let incoming;
   try {
-    incoming = normalizeMatchLedger(req.body?.ledger);
-  } catch (err) {
-    return res.status(400).json({ error: err.message || 'El registro de partidas no es válido.' });
-  }
-
-  let client;
-  let transactionStarted = false;
-  try {
-    client = await pool.connect();
-    await client.query('BEGIN');
-    transactionStarted = true;
-    const emptyLedger = JSON.stringify({ version: 1, legacy: {}, runs: {} });
-    const inserted = await client.query(
-      "INSERT INTO cloud_saves (user_id, save_slot, save_data) VALUES ($1, 'stats-ledger', $2::jsonb) ON CONFLICT (user_id, save_slot) DO NOTHING RETURNING user_id",
-      [userId, emptyLedger]
-    );
-    const current = await client.query(
-      "SELECT save_data FROM cloud_saves WHERE user_id = $1 AND save_slot = 'stats-ledger' FOR UPDATE",
-      [userId]
-    );
-    if (!current.rows.length) throw new Error('No se pudo bloquear el registro de estadísticas.');
-    let currentLedger;
-    if (inserted.rowCount === 1) {
-      // Migración de lectura única: el agregado anterior se conserva como base,
-      // y a partir de aquí solo se suman registros de partidas identificadas.
-      const legacy = await client.query(
-        "SELECT save_data FROM cloud_saves WHERE user_id = $1 AND save_slot = 'stats' LIMIT 1",
-        [userId]
-      );
-      currentLedger = normalizeMatchLedger({
-        version: 1,
-        legacy: legacy.rows[0]?.save_data?.stats || {},
-        runs: {}
-      });
-    } else {
-      currentLedger = normalizeMatchLedger(current.rows[0].save_data);
-    }
-    const merged = mergeMatchLedgers(currentLedger, incoming);
-    await client.query(
-      "UPDATE cloud_saves SET save_data = $2::jsonb, updated_at = CURRENT_TIMESTAMP WHERE user_id = $1 AND save_slot = 'stats-ledger'",
-      [userId, JSON.stringify(merged)]
-    );
-    await client.query('COMMIT');
-    transactionStarted = false;
+    const merged = await saveMatchLedger(pool, userId, req.body?.ledger);
     return res.json({ success: true, ledger: merged });
   } catch (err) {
-    if (client && transactionStarted) {
-      try { await client.query('ROLLBACK'); } catch (_) { /* conservar el error original */ }
+    if (err instanceof TypeError) {
+      return res.status(400).json({ error: err.message || 'El registro de partidas no es válido.' });
     }
-    console.error('Error en /api/saves/match-ledger:', err.message);
     if (err instanceof RangeError) {
       return res.status(413).json({ error: err.message || 'El registro combinado supera el tamaño permitido.' });
     }
+    console.error('Error en /api/saves/match-ledger:', err.message);
     return res.status(500).json({ error: 'No se pudieron fusionar las estadísticas.' });
-  } finally {
-    client?.release();
   }
 });
-
 
 app.get('/api/saves/cloud-all', async (req, res) => {
   const auth = requireAuth(req, res);
@@ -923,7 +888,7 @@ app.post('/api/identity/claim', async (req, res) => {
       [auth.id]
     );
     const playerId = String(account.rows[0]?.player_id || '').trim();
-    if (!playerId || !PLAYER_ID_RE.test(playerId)) {
+    if (!isValidPlayerId(playerId)) {
       await client.query('ROLLBACK');
       return res.status(409).json({ success: false, error: 'La cuenta no tiene un ID de jugador vinculado.' });
     }
@@ -939,13 +904,7 @@ app.post('/api/identity/claim', async (req, res) => {
       }
     }
 
-    await client.query('DELETE FROM identity_claims WHERE player_id = $1', [playerId]);
-    for (const [field, value] of Object.entries(fields)) {
-      await client.query(
-        'INSERT INTO identity_claims (player_id, field, value) VALUES ($1, $2, $3)',
-        [playerId, field, value]
-      );
-    }
+    await saveIdentityClaims(client, playerId, fields);
     await client.query('COMMIT');
     return res.json({ success: true });
   } catch (err) {
@@ -960,12 +919,13 @@ app.post('/api/identity/claim', async (req, res) => {
 // ========================================================
 // TIENDA (monedas y artículos). Los precios viven SOLO en el servidor.
 // ========================================================
-const SHOP_PRICES = {
-  neon: 200, gold: 350, crimson: 250, toxic: 180, void: 400, ice: 180,
-  nv_scope: 350
-};
-const SHOP_BANNERS = new Set(['default', 'neon', 'gold', 'crimson', 'toxic', 'void', 'ice']);
 const DAILY_COINS = 100;
+
+// Catálogo público de tienda: el servidor conserva los precios y categorías autoritativos.
+app.get('/api/shop/catalog', (req, res) => {
+  res.set('Cache-Control', 'public, max-age=300');
+  return res.json({ items: getPublicShopCatalog() });
+});
 
 async function shopState(userId) {
   const u = await pool.query('SELECT coins, banner_id, daily_claim FROM users WHERE id = $1', [userId]);
@@ -1001,8 +961,8 @@ app.post('/api/shop/buy', economyRateLimit, async (req, res) => {
   if (!auth) return;
   if (!requireDB(res)) return;
   const itemId = String((req.body || {}).itemId || '');
-  const price = SHOP_PRICES[itemId];
-  if (price === undefined) return res.status(400).json({ error: 'Ese artículo no está en la tienda.' });
+  const price = getShopPrice(SHOP_PRICES, itemId);
+  if (price === null) return res.status(400).json({ error: 'Ese artículo no está en la tienda.' });
   let client;
   try {
     client = await pool.connect();
@@ -1018,12 +978,17 @@ app.post('/api/shop/buy', economyRateLimit, async (req, res) => {
       await client.query('ROLLBACK');
       return res.status(409).json({ error: 'Ya tienes este artículo.' });
     }
-    if (Number(account.rows[0].coins) < price) {
+    const currentCoins = account.rows[0].coins == null ? 350 : Number(account.rows[0].coins);
+    if (safeCoinCredit(currentCoins, 0) === null) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'El saldo de la cuenta no es válido. Contacta con soporte.' });
+    }
+    if (currentCoins < price) {
       await client.query('ROLLBACK');
       return res.status(402).json({ error: 'No tienes suficientes monedas.' });
     }
     const debit = await client.query(
-      'UPDATE users SET coins = coins - $2 WHERE id = $1 RETURNING coins',
+      'UPDATE users SET coins = COALESCE(coins, 350) - $2 WHERE id = $1 RETURNING coins',
       [auth.id, price]
     );
     await client.query('INSERT INTO shop_owned (user_id, item_id) VALUES ($1, $2)', [auth.id, itemId]);
@@ -1065,12 +1030,18 @@ app.post('/api/shop/daily-claim', economyRateLimit, async (req, res) => {
   if (!requireDB(res)) return;
   try {
     const r = await pool.query(
-      `UPDATE users SET coins = coins + $2, daily_claim = CURRENT_DATE
-       WHERE id = $1 AND (daily_claim IS NULL OR daily_claim < CURRENT_DATE)
+      `UPDATE users SET coins = COALESCE(coins, 350) + $2, daily_claim = CURRENT_DATE
+       WHERE id = $1
+         AND (daily_claim IS NULL OR daily_claim < CURRENT_DATE)
+         AND COALESCE(coins, 350) >= 0
+         AND COALESCE(coins, 350) <= $3
        RETURNING coins`,
-      [auth.id, DAILY_COINS]
+      [auth.id, DAILY_COINS, MAX_COIN_BALANCE - DAILY_COINS]
     );
-    if (!r.rows.length) return res.status(409).json({ error: 'Ya reclamaste las monedas de hoy.' });
+    if (!r.rows.length) return res.status(409).json({ error: 'Ya reclamaste las monedas de hoy o alcanzaste el saldo máximo.' });
+    if (safeCoinCredit(Number(r.rows[0].coins) - DAILY_COINS, DAILY_COINS) !== Number(r.rows[0].coins)) {
+      return res.status(500).json({ error: 'El saldo resultante no es válido.' });
+    }
     res.json({ success: true, coins: r.rows[0].coins, added: DAILY_COINS });
   } catch (err) {
     res.status(500).json({ error: 'No se pudo reclamar.' });
@@ -1121,7 +1092,7 @@ app.post('/api/friends/request', friendRateLimit, async (req, res) => {
     const secondId = Math.max(Number(auth.id), Number(target.id));
     await client.query('SELECT pg_advisory_xact_lock($1, $2)', [firstId, secondId]);
     const existing = await client.query(
-      `SELECT status, from_name, to_name FROM friend_requests
+      `SELECT status, from_user_id, from_name, to_name FROM friend_requests
        WHERE (from_user_id = $1 AND to_user_id = $2)
           OR (from_user_id = $2 AND to_user_id = $1)
        ORDER BY created_at DESC LIMIT 1`,
@@ -1135,9 +1106,7 @@ app.post('/api/friends/request', friendRateLimit, async (req, res) => {
       }
       if (row.status === 'enviada') {
         await client.query('ROLLBACK');
-        return res.status(409).json({ error: row.from_name.toLowerCase() === String(requesterName).toLowerCase()
-          ? 'Ya enviaste una solicitud a ese jugador.'
-          : 'Ese jugador ya te envió una solicitud.' });
+        return res.status(409).json({ error: duplicateFriendRequestMessage(row, auth.id) });
       }
     }
     await client.query(
@@ -1174,7 +1143,7 @@ app.get('/api/clans', async (req, res) => {
   }
 });
 
-app.post('/api/clans', async (req, res) => {
+app.post('/api/clans', clanRateLimit, async (req, res) => {
   const auth = requireAuth(req, res);
   if (!auth) return;
   if (!requireDB(res)) return;
@@ -1208,7 +1177,7 @@ app.post('/api/clans', async (req, res) => {
   }
 });
 
-app.post('/api/clans/join', async (req, res) => {
+app.post('/api/clans/join', clanRateLimit, async (req, res) => {
   const auth = requireAuth(req, res);
   if (!auth) return;
   if (!requireDB(res)) return;
@@ -1245,7 +1214,7 @@ app.post('/api/clans/join', async (req, res) => {
   }
 });
 
-app.post('/api/clans/leave', async (req, res) => {
+app.post('/api/clans/leave', clanRateLimit, async (req, res) => {
   const auth = requireAuth(req, res);
   if (!auth) return;
   if (!requireDB(res)) return;
@@ -1253,15 +1222,25 @@ app.post('/api/clans/leave', async (req, res) => {
   try {
     client = await pool.connect();
     await client.query('BEGIN');
-    const r = await client.query('DELETE FROM clan_members WHERE user_id = $1 RETURNING clan_id', [auth.id]);
-    if (!r.rows.length) {
+    const membership = await client.query('SELECT clan_id FROM clan_members WHERE user_id = $1 LIMIT 1', [auth.id]);
+    if (!membership.rows.length) {
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'No perteneces a ningún clan.' });
     }
+    const clanId = Number(membership.rows[0].clan_id);
+    // Serializa salidas y entradas del mismo clan antes de cambiar su liderazgo.
+    await client.query('SELECT id FROM clans WHERE id = $1 FOR UPDATE', [clanId]);
+    const r = await client.query('DELETE FROM clan_members WHERE user_id = $1 AND clan_id = $2 RETURNING clan_id', [auth.id, clanId]);
+    if (!r.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'La membresía cambió. Actualiza el clan e inténtalo de nuevo.' });
+    }
+    // Si sale el líder, transfiere el liderazgo al miembro más antiguo que permanece.
+    await transferClanLeadership(client, clanId, auth.id);
     // La limpieza ocurre dentro de la misma transacción que la salida.
     await client.query(
       'DELETE FROM clans c WHERE c.id = $1 AND NOT EXISTS (SELECT 1 FROM clan_members m WHERE m.clan_id = c.id)',
-      [r.rows[0].clan_id]
+      [clanId]
     );
     await client.query('COMMIT');
     return res.json({ success: true });
@@ -1278,7 +1257,13 @@ app.get('/api/clans/mine', async (req, res) => {
   if (!auth) return;
   if (!requireDB(res)) return;
   try {
-    const r = await pool.query('SELECT c.id, c.name, c.tag, c.level, c.buff, c.description AS desc FROM clan_members m JOIN clans c ON c.id = m.clan_id WHERE m.user_id = $1', [auth.id]);
+    const r = await pool.query(
+      `SELECT c.id, c.name, c.tag, c.level, c.max_members AS max, c.buff, c.description AS desc,
+              (SELECT COUNT(*) FROM clan_members cm WHERE cm.clan_id = c.id)::int AS count
+       FROM clan_members m JOIN clans c ON c.id = m.clan_id
+       WHERE m.user_id = $1`,
+      [auth.id]
+    );
     res.json({ clan: r.rows[0] || null });
   } catch (err) {
     res.status(500).json({ error: 'No se pudo cargar tu clan.' });
@@ -1293,18 +1278,8 @@ app.get('/api/friends', async (req, res) => {
   if (!auth) return;
   if (!requireDB(res)) return;
   try {
-    const r = await pool.query(
-      `SELECT COALESCE(sender.username, fr.from_name) AS from_name,
-              COALESCE(recipient.username, fr.to_name) AS to_name,
-              COALESCE(sender.player_id, '') AS from_id,
-              COALESCE(recipient.player_id, '') AS to_id,
-              fr.status
-       FROM friend_requests fr
-       LEFT JOIN users sender ON sender.id = fr.from_user_id
-       LEFT JOIN users recipient ON recipient.id = fr.to_user_id
-       WHERE fr.from_user_id = $1 OR fr.to_user_id = $1
-       ORDER BY fr.created_at DESC LIMIT 200`, [auth.id]);
-    res.json({ friends: r.rows });
+    const friends = await listFriendRelations(pool, auth.id);
+    res.json({ friends });
   } catch (err) {
     res.status(500).json({ error: 'No se pudieron cargar los amigos.' });
   }
@@ -1349,8 +1324,9 @@ app.post('/api/friends/respond', friendRateLimit, async (req, res) => {
   const auth = requireAuth(req, res);
   if (!auth) return;
   if (!requireDB(res)) return;
-  const from = String((req.body || {}).from || '');
-  const accept = !!(req.body || {}).accept;
+  const validation = validateFriendResponse(req.body || {});
+  if (!validation.ok) return res.status(400).json({ error: validation.error });
+  const { from, accept } = validation;
   try {
     const sender = await pool.query(
       'SELECT id FROM users WHERE lower(username) = lower($1) ORDER BY id LIMIT 2',
@@ -1409,11 +1385,18 @@ app.post('/api/mail/claim', economyRateLimit, async (req, res) => {
       await client.query('ROLLBACK');
       return res.status(409).json({ error: 'Ese correo ya fue reclamado o no existe.' });
     }
-    const added = Number(m.rows[0].gold) || 0;
-    const u = await client.query('UPDATE users SET gold = gold + $1 WHERE id = $2 RETURNING gold', [added, auth.id]);
+    const added = Number(m.rows[0].gold);
+    if (!Number.isSafeInteger(added) || added < 0 || added > MAX_COIN_BALANCE) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'La recompensa de ese correo no es válida.' });
+    }
+    const u = await client.query(
+      'UPDATE users SET gold = COALESCE(gold, 0) + $1 WHERE id = $2 AND COALESCE(gold, 0) >= 0 AND COALESCE(gold, 0) <= $3 RETURNING gold',
+      [added, auth.id, MAX_COIN_BALANCE - added]
+    );
     if (!u.rows.length) {
       await client.query('ROLLBACK');
-      return res.status(404).json({ error: 'Cuenta no encontrada.' });
+      return res.status(409).json({ error: 'El saldo de Bolsa de Oro alcanzó su límite.' });
     }
     await client.query('COMMIT');
     return res.json({ success: true, added, gold: u.rows[0].gold });
@@ -1431,6 +1414,29 @@ app.post('/api/mail/claim', economyRateLimit, async (req, res) => {
 // DATOS DEL JUGADOR (logros y progreso del navegador, solo claves permitidas)
 // ========================================================
 const USER_DATA_KEYS = new Set(['cloneXit.achv95.v1', 'cloneXit.friends.v1', 'cloneXit.skills.v1', 'cloneXit.profileExtra.v1', 'cloneXit.stash.v1']);
+
+// Gasto de Bolsa de Oro: el servidor descuenta solo si el saldo alcanza.
+app.post('/api/gold/spend', economyRateLimit, async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  const validation = validateCurrencySpend(req.body || {});
+  if (!validation.ok) return res.status(400).json({ error: validation.error });
+  try {
+    const result = await pool.query(
+      'UPDATE users SET gold = COALESCE(gold, 0) - $2 WHERE id = $1 AND COALESCE(gold, 0) >= $2 RETURNING gold',
+      [auth.id, validation.amount]
+    );
+    if (!result.rows.length) {
+      const account = await pool.query('SELECT gold FROM users WHERE id = $1', [auth.id]);
+      if (!account.rows.length) return res.status(404).json({ error: 'Cuenta no encontrada.' });
+      return res.status(402).json({ error: 'No tienes suficiente Bolsa de Oro.' });
+    }
+    return res.json({ success: true, gold: result.rows[0].gold, spent: validation.amount });
+  } catch (err) {
+    return res.status(500).json({ error: 'No se pudo completar el gasto.' });
+  }
+});
 
 app.get('/api/data/:key', async (req, res) => {
   const auth = requireAuth(req, res);
@@ -1485,10 +1491,16 @@ app.get('/api/health', (req, res) => {
 const wss = new WebSocketServer({ server, maxPayload: 64 * 1024 });
 const clients = new Map();   // ws -> { id, username, room }
 const rooms = new Map();     // code -> { code, host, members: Set<ws>, spectators: Set<ws>, watchers: Set<ws>, started, createdAt }
+const socketRateLimiter = createSocketRateLimiter();
 const MAX_SPECTATORS = 10;
 const MAX_ROOM = 8;
 const RECONNECT_GRACE_MS = 45_000;
 const globalHistory = []; // últimos 50 mensajes del chat global
+const pendingDuoInvites = new Map(); // invitaciones verificadas por cuenta, sala y TTL
+const { addPendingDuoInvite, consumePendingDuoInvite } = require('./server-duo-invites.cjs');
+const { sanitizePublicAchievements } = require('./server-achievements.cjs');
+const { sanitizeTeamSignal } = require('./server-team-signal.cjs');
+const { isValidPlayerId } = require('./server-player-id.cjs');
 
 function roomCode() {
   const chars = PLAYER_ID_ALPHABET;
@@ -1501,6 +1513,13 @@ function roomCode() {
 
 function sendTo(ws, data) {
   if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(data));
+}
+
+function allowSocketAction(client, category, max, windowMs) {
+  const identity = client && client.authenticated && Number.isSafeInteger(Number(client.accountId)) && Number(client.accountId) > 0
+    ? 'account:' + Number(client.accountId)
+    : 'guest:' + String(client?.id || 'unknown');
+  return socketRateLimiter.allow(identity + ':' + category, max, windowMs);
 }
 
 function roomMembers(room, exclude = null) {
@@ -1704,6 +1723,23 @@ wss.on('connection', (ws) => {
         ? rebindDisconnectedSession({ socket: ws, client: me, clients, rooms, now: Date.now() })
         : null;
       sendTo(ws, { type: 'global_history', messages: globalHistory });
+      if (resumed) {
+        const closedRooms = new Set(resumed.closedRooms || []);
+        for (const changedRoom of resumed.changedRooms || []) {
+          if (closedRooms.has(changedRoom)) {
+            for (const spectatorSocket of Array.from(changedRoom.spectators || [])) {
+              const spectator = clients.get(spectatorSocket);
+              if (spectator) spectator.spectating = null;
+              sendTo(spectatorSocket, { type: 'spectate_ended', reason: 'room_closed' });
+            }
+            changedRoom.spectators?.clear();
+            changedRoom.watchers?.clear();
+          } else if (changedRoom !== resumed.room && rooms.get(changedRoom.code) === changedRoom) {
+            updateZombieStream(changedRoom);
+            broadcastRoomUpdate(changedRoom);
+          }
+        }
+      }
       if (resumed && resumed.room) {
         const room = resumed.room;
         const snapshot = buildRoomSnapshot(room, clients);
@@ -1719,6 +1755,7 @@ wss.on('connection', (ws) => {
 
     // ---------- chat global ----------
     if (msg.type === 'global_chat') {
+      if (!allowSocketAction(me, 'global-chat', 8, 10_000)) return sendTo(ws, { type: 'chat_error', error: 'Estás enviando mensajes demasiado rápido.' });
       const text = String(msg.text || '').trim().slice(0, 200);
       if (!text) return;
       const entry = { username: me.username, avatar: me.avatar, text, ts: Date.now() };
@@ -1733,6 +1770,7 @@ wss.on('connection', (ws) => {
 
     // ---------- mensajes privados (guardados; notifican si está conectado) ----------
     if (msg.type === 'dm') {
+      if (!allowSocketAction(me, 'direct-message', 8, 60_000)) return sendTo(ws, { type: 'dm_error', error: 'Espera un momento antes de enviar más mensajes.' });
       if (!me.authenticated || !Number.isSafeInteger(Number(me.accountId))) {
         return sendTo(ws, { type: 'dm_error', error: 'Inicia sesión para enviar mensajes privados.' });
       }
@@ -1772,6 +1810,7 @@ wss.on('connection', (ws) => {
     }
 
     if (msg.type === 'dm_history') {
+      if (!allowSocketAction(me, 'direct-message-history', 20, 60_000)) return sendTo(ws, { type: 'dm_error', error: 'Espera un momento antes de consultar más conversaciones.' });
       const other = String(msg.with || '').trim().slice(0, 40);
       if (!me.authenticated || !other || !process.env.DATABASE_URL) {
         return sendTo(ws, { type: 'dm_history', with: other, messages: [] });
@@ -1802,6 +1841,7 @@ wss.on('connection', (ws) => {
     }
 
     if (msg.type === 'room_list') {
+      if (!allowSocketAction(me, 'room-list', 12, 60_000)) return sendTo(ws, { type: 'room_error', error: 'Estás actualizando la lista demasiado rápido.' });
       const list = Array.from(rooms.values())
         .filter((r) => r.members.size > 0)
         .map((r) => {
@@ -1824,6 +1864,7 @@ wss.on('connection', (ws) => {
     }
 
     if (msg.type === 'room_create') {
+      if (!allowSocketAction(me, 'room-create', 3, 60_000)) return sendTo(ws, { type: 'room_error', error: 'Has creado demasiadas salas. Espera un minuto.' });
       const options = normalizeRoomOptions({ map: msg.map, difficulty: msg.difficulty });
       const room = { code: roomCode(), host: me.id, ...options, members: new Set(), spectators: new Set(), watchers: new Set(), started: false, revision: 1, zombies: [], zombieSeq: 0, zombieUpdatedAt: 0, createdAt: Date.now() };
       rooms.set(room.code, room);
@@ -1832,6 +1873,7 @@ wss.on('connection', (ws) => {
     }
 
     if (msg.type === 'room_join') {
+      if (!allowSocketAction(me, 'room-join', 12, 60_000)) return sendTo(ws, { type: 'room_error', error: 'Estás intentando entrar a demasiadas salas. Espera un momento.' });
       const code = String(msg.code || '').trim().toUpperCase();
       const room = rooms.get(code);
       if (!room) return sendTo(ws, { type: 'room_error', error: 'Esa sala no existe o ya se cerró.' });
@@ -1863,6 +1905,7 @@ wss.on('connection', (ws) => {
     }
 
     if (msg.type === 'spectate_friend') {
+      if (!allowSocketAction(me, 'spectate-friend', 6, 60_000)) return sendTo(ws, { type: 'spectate_error', error: 'Espera un momento antes de volver a solicitar acceso.' });
       const wanted = String(msg.target || '').trim().toLowerCase();
       if (!wanted) return;
       if (!me.authenticated || !Number.isSafeInteger(Number(me.accountId))) {
@@ -1917,8 +1960,57 @@ wss.on('connection', (ws) => {
       return;
     }
 
+    if (msg.type === 'clan_chat') {
+      if (!allowSocketAction(me, 'clan-chat', 8, 10_000)) return sendTo(ws, { type: 'clan_chat_error', error: 'Estás enviando mensajes demasiado rápido.' });
+      // Solo cuentas autenticadas y miembros verificados por ID reciben el chat del clan.
+      if (!me.authenticated || !dbReady || !Number.isSafeInteger(Number(me.accountId)) || Number(me.accountId) <= 0) {
+        return sendTo(ws, { type: 'clan_chat_error', error: 'Inicia sesión con una cuenta que pertenezca a un clan.' });
+      }
+      try {
+        const { listClanMemberAccountIds } = require('./server-clan-war.cjs');
+        const allowedIds = await listClanMemberAccountIds(pool, me.accountId);
+        if (!allowedIds.has(Number(me.accountId))) {
+          return sendTo(ws, { type: 'clan_chat_error', error: 'No perteneces a un clan sincronizado.' });
+        }
+        const text = String(msg.text || '').trim().slice(0, 240);
+        if (!text) return;
+        const out = JSON.stringify({ type: 'clan_chat', text, from: me.username, user: me.username });
+        for (const [w, c] of clients) {
+          if (w !== ws && w.readyState === WebSocket.OPEN && c && c.authenticated === true &&
+              allowedIds.has(Number(c.accountId))) w.send(out);
+        }
+        sendTo(ws, { type: 'clan_chat_sent', from: me.username, text, sentAt: Date.now() });
+      } catch (err) {
+        sendTo(ws, { type: 'clan_chat_error', error: 'No se pudo verificar la membresía del clan.' });
+      }
+      return;
+    }
+    if (msg.type === 'clan_war_start') {
+      if (!allowSocketAction(me, 'clan-war-start', 2, 60_000)) return sendTo(ws, { type: 'clan_war_error', error: 'Espera antes de volver a enviar el aviso.' });
+      if (!me.authenticated || !dbReady || !Number.isSafeInteger(Number(me.accountId)) || Number(me.accountId) <= 0) {
+        return sendTo(ws, { type: 'clan_war_error', error: 'Inicia sesión con una cuenta que pertenezca a un clan.' });
+      }
+      try {
+        const { listClanMemberAccountIds, isClanWarRecipient } = require('./server-clan-war.cjs');
+        const allowedIds = await listClanMemberAccountIds(pool, me.accountId);
+        if (!allowedIds.has(Number(me.accountId))) {
+          return sendTo(ws, { type: 'clan_war_error', error: 'No perteneces a un clan sincronizado.' });
+        }
+        const out = JSON.stringify({
+          type: 'clan_war_start',
+          rival: String(msg.rival || '').trim().slice(0, 80),
+          user: me.username
+        });
+        for (const [w, client] of clients) {
+          if (w.readyState === WebSocket.OPEN && isClanWarRecipient(client, allowedIds, ws, w)) w.send(out);
+        }
+      } catch (err) {
+        sendTo(ws, { type: 'clan_war_error', error: 'No se pudo verificar la membresía del clan.' });
+      }
+      return;
+    }
     const room = me.room ? rooms.get(me.room) : null;
-    if (!room) return; // sin sala no hay sincronización
+    if (!room || !room.members.has(ws)) return; // solo miembros actuales pueden sincronizar la sala
 
     // Solo el anfitrión puede publicar el estado autoritativo de infectados.
     // El servidor valida y conserva la última instantánea para entradas y reconexiones.
@@ -1940,15 +2032,18 @@ wss.on('connection', (ws) => {
 
     // Instantánea de infectados cercanos (solo se reenvía a quien la pidió)
     if (msg.type === 'spec_zombies') {
-      if (!room.watchers.size || !Array.isArray(msg.z)) return;
-      const payload = JSON.stringify({ type: 'spec_zombies', id: me.id, z: msg.z.slice(0, 40) });
+      if (!room.watchers.size) return;
+      if (!allowSocketAction(me, 'spectator-zombie-stream', 6, 1_000)) return;
+      const zombies = sanitizeZombieSnapshot(msg.z);
+      if (!zombies) return;
+      const payload = JSON.stringify({ type: 'spec_zombies', id: me.id, z: zombies });
       for (const w of room.watchers) if (w !== ws && w.readyState === WebSocket.OPEN) w.send(payload);
       return;
     }
 
     // Iniciar partida: avisa a todos los de la sala (aunque sea un solo jugador)
     if (msg.type === 'room_start') {
-      if (room.host !== me.id || me.disconnectedAt) {
+      if (room.host !== me.id || me.disconnectedAt || !room.members.has(ws)) {
         return sendTo(ws, { type: 'room_error', error: 'Solo el anfitrión actual puede iniciar la partida.' });
       }
       room.started = true;
@@ -1983,43 +2078,26 @@ wss.on('connection', (ws) => {
     }
 
     // Clanes: chat y aviso de guerra llegan a todos los jugadores conectados
-    if (msg.type === 'clan_chat') {
-      // solo llega a los miembros del mismo clan (según la base de datos)
-      let allowed = new Set();
-      try {
-        if (process.env.DATABASE_URL && me.accountId) {
-          const r = await pool.query(
-            `SELECT u.username FROM clan_members m
-             JOIN clan_members m2 ON m2.clan_id = m.clan_id
-             JOIN users u ON u.id = m2.user_id
-             WHERE m.user_id = $1`, [me.accountId]);
-          allowed = new Set(r.rows.map((x) => String(x.username).toLowerCase()));
-        }
-      } catch (e) { /* sin clan */ }
-      if (!allowed.size) return;
-      const out = JSON.stringify({ ...msg, from: me.username, user: me.username });
-      for (const [w, c] of clients) {
-        if (w !== ws && w.readyState === WebSocket.OPEN && allowed.has(String(c.username).toLowerCase())) w.send(out);
-      }
-      return;
-    }
-    if (msg.type === 'clan_war_start') {
-      const out = JSON.stringify({ ...msg, user: me.username });
-      for (const w of clients.keys()) if (w !== ws && w.readyState === WebSocket.OPEN) w.send(out);
-      return;
-    }
-    // Logros públicos: se reenvían a la sala
+    // Resumen cosmético de logros: sanitizado y vinculado al usuario autenticado.
     if (msg.type === 'achievements') {
       const vr = me.room ? rooms.get(me.room) : null;
-      if (vr) broadcastRoom(vr, { type: 'achievements', from: me.username, payload: msg.payload }, ws);
+      if (!vr || !vr.members.has(ws)) return;
+      if (!allowSocketAction(me, 'achievement-summary', 4, 60_000)) {
+        return sendTo(ws, { type: 'achievement_error', error: 'Espera antes de volver a sincronizar tus logros.' });
+      }
+      const payload = sanitizePublicAchievements(msg.payload, me.username, Date.now());
+      if (!payload) return;
+      broadcastRoom(vr, { type: 'achievements', from: me.username, payload }, ws);
       return;
     }
 
     // Invitaciones de dúo: el servidor valida amistad y presencia en la misma sala.
     if (msg.type === 'duo_invite') {
+      if (!allowSocketAction(me, 'duo-invite', 8, 60_000)) return sendTo(ws, { type: 'duo_invite_error', error: 'Has enviado demasiadas invitaciones. Espera un momento.' });
       const room = me.room ? rooms.get(me.room) : null;
-      if (!me.authenticated || !room || !dbReady) {
-        sendTo(ws, { type: 'duo_invite_error', error: 'Debes estar conectado a una sala con tu cuenta para invitar.' });
+      if (!me.authenticated || !room || !room.members.has(ws) || !dbReady ||
+          !Number.isSafeInteger(Number(me.accountId)) || Number(me.accountId) <= 0) {
+        sendTo(ws, { type: 'duo_invite_error', error: 'Debes entrar a una sala con una cuenta válida para invitar.' });
         return;
       }
       const recipient = findUniqueSocketRecipient(
@@ -2027,14 +2105,17 @@ wss.on('connection', (ws) => {
         { sender: ws, targetUsername: String(msg.to || ''), openState: WebSocket.OPEN }
       );
       if (!recipient) {
-        sendTo(ws, { type: 'duo_invite_error', error: 'Ese amigo no está conectado en esta sala.' });
+        sendTo(ws, { type: 'duo_invite_error', error: 'Ese amigo no está conectado de forma única en esta sala.' });
         return;
       }
       const [targetWs, target] = recipient;
-      if (!target.authenticated || !Number.isSafeInteger(Number(target.accountId))) {
+      if (!target.authenticated || !Number.isSafeInteger(Number(target.accountId)) || Number(target.accountId) <= 0) {
         sendTo(ws, { type: 'duo_invite_error', error: 'El amigo debe entrar con su cuenta.' });
         return;
       }
+
+      const now = Date.now();
+
       try {
         const friendship = await pool.query(
           `SELECT id FROM friend_requests
@@ -2045,18 +2126,44 @@ wss.on('connection', (ws) => {
           [me.accountId, target.accountId]
         );
         if (!friendship.rows.length) {
-          sendTo(ws, { type: 'duo_invite_error', error: 'Solo puedes invitar a amigos que hayan aceptado tu solicitud.' });
+          sendTo(ws, { type: 'duo_invite_error', error: 'Solo puedes formar dúo con amigos que hayan aceptado tu solicitud.' });
           return;
         }
         if (clients.get(ws) !== me || clients.get(targetWs) !== target ||
             ws.readyState !== WebSocket.OPEN || targetWs.readyState !== WebSocket.OPEN ||
-            me.room !== target.room) return;
+            me.room !== target.room || !room.members.has(ws) || !room.members.has(targetWs)) return;
+
+        if (msg.accepted === true) {
+          const consumed = consumePendingDuoInvite(pendingDuoInvites, {
+            roomCode: room.code,
+            fromId: Number(target.accountId),
+            toId: Number(me.accountId),
+            now
+          });
+          if (!consumed) return sendTo(ws, { type: 'duo_invite_error', error: 'La invitación ya venció o no existe.' });
+          sendTo(targetWs, {
+            type: 'duo_invite', from: me.username, to: target.username, accepted: true
+          });
+          sendTo(ws, {
+            type: 'duo_invite_accepted', from: target.username, to: me.username, accepted: true
+          });
+          return;
+        }
+
+        const stored = addPendingDuoInvite(pendingDuoInvites, {
+          roomCode: room.code,
+          fromId: Number(me.accountId),
+          toId: Number(target.accountId),
+          now
+        });
+        if (!stored) return sendTo(ws, { type: 'duo_invite_error', error: 'No se pudo registrar la invitación.' });
         sendTo(targetWs, {
           type: 'duo_invite',
           from: me.username,
           to: target.username,
-          accepted: !!msg.accepted
+          accepted: false
         });
+        sendTo(ws, { type: 'duo_invite_sent', to: target.username });
       } catch (_) {
         sendTo(ws, { type: 'duo_invite_error', error: 'No se pudo validar la amistad. Inténtalo de nuevo.' });
       }
@@ -2085,6 +2192,7 @@ wss.on('connection', (ws) => {
 
     // Regalos de inventario: solo el destinatario de esta misma sala los recibe.
     if (msg.type === 'ammo_gift' || msg.type === 'heal_gift') {
+      if (!allowSocketAction(me, 'team-gift', 4, 60_000)) return sendTo(ws, { type: 'team_gift_error', error: 'Has enviado demasiados suministros. Espera un momento.' });
       const targetId = typeof msg.targetId === 'string' ? msg.targetId.slice(0, 80) : '';
       const targetWs = Array.from(room.members).find((memberWs) => {
         const member = clients.get(memberWs);
@@ -2105,9 +2213,12 @@ wss.on('connection', (ws) => {
       return;
     }
 
-    // Avisos visuales y tácticos: se reenvían al resto de la sala.
+    // Avisos visuales y tácticos: solo se retransmiten campos permitidos y la identidad autenticada.
     if (['beacon_flare','radar_ping','tactical_ping','team_emote','vehicle_horn','zombie_eliminated'].includes(msg.type)) {
-      broadcastRoom(room, { ...msg, id: me.id, username: me.username }, ws);
+      if (!allowSocketAction(me, 'team-signal', 12, 5_000)) return;
+      const signal = sanitizeTeamSignal(msg.type, msg, me.username);
+      if (!signal) return;
+      broadcastRoom(room, { ...signal, id: me.id, username: me.username }, ws);
       return;
     }
 
@@ -2116,22 +2227,41 @@ wss.on('connection', (ws) => {
       me.avatar = String(msg.avatar || '').slice(0, 16);
       return;
     }
-    if (msg.type === 'revive_downed' || msg.type === 'revive_up') {
-      broadcastRoom(room, { type: msg.type, id: me.id, username: me.username, x: Number(msg.x) || 0, z: Number(msg.z) || 0 }, ws);
+    if (msg.type === 'revive_downed') {
+      if (!allowSocketAction(me, 'revive-downed', 4, 60_000)) return;
+      if (!markPlayerDowned(me, msg)) return;
+      broadcastRoom(room, { type: 'revive_downed', id: me.id, username: me.username, x: me.downedX, z: me.downedZ }, ws);
+      return;
+    }
+    if (msg.type === 'revive_up') {
+      if (!allowSocketAction(me, 'revive-up', 6, 60_000)) return;
+      clearPlayerDowned(me);
+      broadcastRoom(room, { type: 'revive_up', id: me.id, username: me.username, x: me.x, z: me.z }, ws);
       return;
     }
     if (msg.type === 'revive_do') {
-      const target = roomMembers(room).find((p) => p.username === String(msg.target || ''));
-      if (!target) return;
-      for (const w of room.members) {
-        if (clients.get(w) === target) sendTo(w, { type: 'revive_do', by: me.username });
+      if (!allowSocketAction(me, 'revive-do', 4, 60_000)) return;
+      const wanted = String(msg.target || '').trim().slice(0, 40).toLowerCase();
+      if (!wanted) return;
+      const matches = roomMembers(room).filter((p) => String(p.username || '').toLowerCase() === wanted);
+      if (matches.length !== 1) return;
+      const target = matches[0];
+      if (!canRevivePlayer(me, target, Date.now(), 3.4)) {
+        return sendTo(ws, { type: 'revive_error', error: 'Acércate a un compañero caído para poder revivirlo.' });
+      }
+      clearPlayerDowned(target);
+      for (const memberSocket of room.members) {
+        if (clients.get(memberSocket) === target) sendTo(memberSocket, { type: 'revive_do', by: me.username });
       }
       broadcastRoom(room, { type: 'revive_up', id: target.id, username: target.username }, ws);
       return;
     }
 
     if (msg.type === 'chat') {
-      const text = String(msg.text || '').trim().slice(0, 120);
+      if (!allowSocketAction(me, 'room-chat', 10, 10_000)) return;
+      const text = typeof msg.text === 'string'
+        ? msg.text.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 120)
+        : '';
       if (!text) return;
       broadcastRoom(room, { type: 'chat_msg', id: me.id, username: me.username, avatar: me.avatar, text });
       return;
