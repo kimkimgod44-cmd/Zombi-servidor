@@ -9,4 +9,11 @@ function safeCoinCredit(current, amount) {
   return Number.isSafeInteger(next) && next <= MAX_COIN_BALANCE ? next : null;
 }
 
-module.exports = { MAX_COIN_BALANCE, safeCoinCredit };
+function getShopPrice(prices, itemId) {
+  if (!prices || typeof prices !== 'object' ||
+      !Object.prototype.hasOwnProperty.call(prices, String(itemId))) return null;
+  const price = prices[String(itemId)];
+  return Number.isSafeInteger(price) && price > 0 ? price : null;
+}
+
+module.exports = { MAX_COIN_BALANCE, safeCoinCredit, getShopPrice };
