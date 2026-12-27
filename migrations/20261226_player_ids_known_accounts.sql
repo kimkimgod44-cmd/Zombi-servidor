@@ -4,7 +4,7 @@
 -- No cambia contraseñas, correo, username, handle, monedas ni progreso.
 BEGIN;
 
-DO $$
+DO $do$
 DECLARE
   yumi_count INTEGER;
   kary_count INTEGER;
@@ -70,7 +70,7 @@ BEGIN
   WHERE lower(username) = 'test'
     AND lower(handle) = 'test'
     AND player_id = 'CX-A9CT-NPZX';
-END $;
+END $do$;
 
 -- Reserva el siguiente ID automático después de las cuentas #2 y #3.
 CREATE SEQUENCE IF NOT EXISTS public.player_id_seq START WITH 4 INCREMENT BY 1;
