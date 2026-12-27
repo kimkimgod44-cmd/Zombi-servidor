@@ -365,14 +365,7 @@ function verifyPage(res, status, title, message) {
 // ========================================================
 
 const PLAYER_ID_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-async function newPlayerId() {
-  const result = await pool.query("SELECT nextval('player_id_seq') AS n");
-  const n = Number(result.rows[0].n);
-  if (!Number.isSafeInteger(n) || n < 4 || n > 9999) {
-    throw new Error('Se agotó el rango de ID públicos.');
-  }
-  return `CX-0000-${String(n).padStart(4, '0')}`;
-}
+const newPlayerId = () => createNextPlayerId(pool);
 
 const WELCOME_BG = 'https://kimkimgod44-cmd.github.io/dead-horizon/assets/bienvenida.jpg';
 const WHATSAPP_CANAL = 'https://whatsapp.com/channel/0029VbDDvAt1XquedSsO4w21';
@@ -1527,7 +1520,7 @@ const pendingDuoInvites = new Map(); // invitaciones verificadas por cuenta, sal
 const { addPendingDuoInvite, consumePendingDuoInvite } = require('./server-duo-invites.cjs');
 const { sanitizePublicAchievements } = require('./server-achievements.cjs');
 const { sanitizeTeamSignal } = require('./server-team-signal.cjs');
-const { isValidPlayerId } = require('./server-player-id.cjs');
+const { isValidPlayerId, createNextPlayerId } = require('./server-player-id.cjs');
 
 function roomCode() {
   const chars = PLAYER_ID_ALPHABET;
