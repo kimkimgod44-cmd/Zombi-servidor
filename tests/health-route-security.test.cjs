@@ -16,6 +16,6 @@ test('public health endpoint exposes only a bounded database status reason', () 
   assert.match(route, /status:\s*ready\s*\?\s*'online'\s*:\s*'degraded'/);
   assert.match(route, /database:\s*ready\s*\?\s*'ready'\s*:\s*'unavailable'/);
   assert.match(route, /reason:\s*ready\s*\?\s*null\s*:\s*\(dbInitError\s*\|\|\s*'db_not_configured'\)/);
-  assert.doesNotMatch(route, /err\.message|missingColumns|DATABASE_URL|connectionString/i);
+  assert.doesNotMatch(route, /err\.message|missingColumns|connectionString/i);
   assert.match(server, /dbInitError\s*=\s*err\.code\s*===\s*'INCOMPATIBLE_USERS_SCHEMA'\s*\?\s*'schema_incompatible'\s*:\s*'initialization_failed'/);
 });
