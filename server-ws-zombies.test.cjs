@@ -6,6 +6,8 @@ const { sanitizeZombieSnapshot, acceptHostZombieSnapshot } = require('./server-w
 const valid = [[2, 1, 0, 4, 0.2, 'z_test_1', 110]];
 assert.deepEqual(sanitizeZombieSnapshot(valid), valid);
 assert.equal(sanitizeZombieSnapshot('not-an-array'), null);
+const oversized = Array.from({ length: 41 }, (_, i) => [2, i, 0, 4, 0, `z_${i}`, 10]);
+assert.equal(sanitizeZombieSnapshot(oversized), null);
 assert.equal(sanitizeZombieSnapshot([[9, 1, 0, 4, 0, 'z_bad', 10]]), null);
 assert.equal(sanitizeZombieSnapshot([[2, 1, 0, 4, 0, 'z_dup', 10], [2, 1, 0, 4, 0, 'z_dup', 10]]), null);
 

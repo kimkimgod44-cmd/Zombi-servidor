@@ -18,6 +18,9 @@ function validateCloudSave(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return { ok: false, error: 'El guardado debe ser un objeto válido.' };
   const slot = input.slot === undefined || input.slot === null || input.slot === '' ? 'slot_1' : input.slot;
   if (typeof slot !== 'string' || slot.length > 50 || !/^[a-zA-Z0-9_-]+$/.test(slot)) return { ok: false, error: 'El espacio de guardado no es válido.' };
+  if (['stats-ledger', 'match-ledger'].includes(slot.toLowerCase())) {
+    return { ok: false, error: 'Ese espacio está reservado para la sincronización protegida de estadísticas.' };
+  }
   if (!input.saveData || typeof input.saveData !== 'object' || Array.isArray(input.saveData)) return { ok: false, error: 'Faltan datos de guardado válidos.' };
   let serialized;
   try { serialized = JSON.stringify(input.saveData); } catch (e) { return { ok: false, error: 'El guardado no se puede procesar.' }; }
