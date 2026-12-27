@@ -9,7 +9,7 @@ DECLARE
   kary_count INTEGER;
 BEGIN
   SELECT COUNT(*) INTO yumi_count
-  FROM public.users WHERE lower(username) = 'yumikikt';
+  FROM public.users WHERE lower(username) = 'yumitikt';
   SELECT COUNT(*) INTO kary_count
   FROM public.users WHERE lower(username) = 'kary305';
 
@@ -19,7 +19,7 @@ BEGIN
 
   IF EXISTS (
     SELECT 1 FROM public.users
-    WHERE player_id = 'CX-CAR0-LlNA--01' AND lower(username) <> 'yumikikt'
+    WHERE player_id = 'CX-CAR0-LlNA--01' AND lower(username) <> 'yumitikt'
   ) OR EXISTS (
     SELECT 1 FROM public.users
     WHERE player_id = 'CX-0000-0002' AND lower(username) <> 'kary305'
@@ -29,7 +29,7 @@ BEGIN
 
   IF EXISTS (
     SELECT 1 FROM public.users
-    WHERE lower(username) = 'yumikikt'
+    WHERE lower(username) = 'yumitikt'
       AND player_id IS NOT NULL
       AND player_id <> 'CX-CAR0-LlNA--01'
   ) OR EXISTS (
@@ -43,7 +43,7 @@ BEGIN
 
   UPDATE public.users
   SET player_id = 'CX-CAR0-LlNA--01'
-  WHERE lower(username) = 'yumikikt' AND player_id IS NULL;
+  WHERE lower(username) = 'yumitikt' AND player_id IS NULL;
 
   UPDATE public.users
   SET player_id = 'CX-0000-0002'
