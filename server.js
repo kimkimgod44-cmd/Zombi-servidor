@@ -661,43 +661,20 @@ app.get('/api/leaderboard', async (req, res) => {
 });
 
 // Guardar puntaje en el ranking
+// El cliente puede modificar sus propios valores y no constituye evidencia de una partida.
+// Hasta disponer de un ledger validado por el servidor, no persistimos estadísticas enviadas por el navegador.
 app.post('/api/leaderboard/submit', leaderboardRateLimit, async (req, res) => {
   const auth = requireAuth(req, res);
   if (!auth) return;
-  if (!requireDB(res)) return;
   const validation = validateLeaderboardSubmission(req.body);
   if (!validation.ok) return res.status(400).json({ error: validation.error });
-  const { kills, wave_reached, survived_time } = validation.values;
 
-  try {
-    const account = await pool.query(
-      'SELECT username, verified FROM users WHERE id = $1 LIMIT 1',
-      [auth.id]
-    );
-    if (!account.rows.length || !account.rows[0].verified) {
-      return res.status(401).json({ error: 'La cuenta ya no está disponible o no está verificada.' });
-    }
-    const canonicalUsername = String(account.rows[0].username || '').trim();
-    if (!canonicalUsername) return res.status(409).json({ error: 'La cuenta no tiene un nombre válido.' });
-
-    await pool.query(`
-      INSERT INTO global_leaderboard (user_id, username, kills, wave_reached, survived_time)
-      VALUES ($1, $2, $3, $4, $5)
-      ON CONFLICT (user_id) DO UPDATE SET
-        username = EXCLUDED.username,
-        kills = EXCLUDED.kills,
-        wave_reached = EXCLUDED.wave_reached,
-        survived_time = EXCLUDED.survived_time,
-        updated_at = CURRENT_TIMESTAMP
-      WHERE
-        (EXCLUDED.kills, EXCLUDED.wave_reached, EXCLUDED.survived_time)
-        >
-        (global_leaderboard.kills, global_leaderboard.wave_reached, global_leaderboard.survived_time)
-    `, [auth.id, canonicalUsername, kills, wave_reached, survived_time]);
-    res.json({ success: true, verified: false, message: 'Registro recibido; las estadísticas no están verificadas por simulación del servidor.' });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
+  return res.status(202).json({
+    success: false,
+    verified: false,
+    pendingServerValidation: true,
+    message: 'Las estadísticas se mantienen pendientes: el servidor todavía no puede verificar esta partida.'
+  });
 });
 
 // Guardado y carga en la nube (cualquier cuenta con sesión válida)
