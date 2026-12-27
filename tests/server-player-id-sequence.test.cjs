@@ -24,7 +24,11 @@ test('rejects invalid sequence values and missing database connection', async ()
 
 test('fresh sequence initialization preserves CX-0000-0004 as the first generated ID', () => {
   const server = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
+  const migration = fs.readFileSync(path.join(__dirname, '..', 'migrations', '20261226_player_ids_known_accounts.sql'), 'utf8');
+  for (const source of [server, migration]) {
+    assert.match(source, /setval\([\s\S]*GREATEST\(\(SELECT last_value FROM (?:public\\.)?player_id_seq\), 3\),[\s\S]*\(SELECT is_called FROM (?:public\\.)?player_id_seq\)/);
+    assert.doesNotMatch(source, /GREATEST\(\(SELECT last_value FROM (?:public\\.)?player_id_seq\), 3\),\\s*true/);
+  }
   assert.match(server, /CREATE SEQUENCE IF NOT EXISTS player_id_seq START WITH 4 INCREMENT BY 1/);
-  assert.match(server, /setval\('player_id_seq', GREATEST\(\(SELECT last_value FROM player_id_seq\), 3\), \(SELECT is_called FROM player_id_seq\)\)/);
-  assert.doesNotMatch(server, /setval\('player_id_seq', GREATEST\(\(SELECT last_value FROM player_id_seq\), 3\), true\)/);
+  assert.match(migration, /CREATE SEQUENCE IF NOT EXISTS public\\.player_id_seq START WITH 4 INCREMENT BY 1/);
 });
