@@ -649,15 +649,15 @@ app.get('/api/auth/me', async (req, res) => {
 });
 
 // Ranking global (Leaderboard)
-app.get('/api/leaderboard', async (req, res) => {
-  if (!requireDB(res)) return;
-  try {
-    const q = await pool.query('SELECT username, kills, wave_reached, survived_time FROM global_leaderboard ORDER BY kills DESC, wave_reached DESC, survived_time DESC LIMIT 25');
-    return res.json({ leaderboard: q.rows });
-  } catch (err) {
-    console.error('Error en /api/leaderboard:', err.message);
-    res.status(500).json({ error: 'No se pudo cargar el ranking.' });
-  }
+// Los registros históricos proceden de clientes y no tienen prueba de partida.
+// Se conservan en la base de datos, pero no se publican como clasificación competitiva.
+app.get('/api/leaderboard', async (_req, res) => {
+  return res.json({
+    leaderboard: [],
+    verified: false,
+    pendingServerValidation: true,
+    message: 'El ranking competitivo estará disponible cuando las partidas puedan validarse en el servidor.'
+  });
 });
 
 // Guardar puntaje en el ranking
