@@ -35,6 +35,8 @@ GROUP BY player_id
 ORDER BY player_id;
 
 -- La secuencia debe reservar el siguiente ID automático a partir de CX-0000-0004.
+SELECT to_regclass('public.player_id_seq') AS player_id_sequence;
+
 SELECT schemaname, sequencename, last_value
 FROM pg_sequences
 WHERE schemaname = 'public' AND sequencename = 'player_id_seq';
