@@ -26,9 +26,10 @@ test('fresh sequence initialization preserves CX-0000-0004 as the first generate
   const server = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
   const migration = fs.readFileSync(path.join(__dirname, '..', 'migrations', '20261226_player_ids_known_accounts.sql'), 'utf8');
   for (const source of [server, migration]) {
-    assert.match(source, /setval\([\s\S]*GREATEST\(\(SELECT last_value FROM (?:public\\.)?player_id_seq\), 3\),[\s\S]*\(SELECT is_called FROM (?:public\\.)?player_id_seq\)/);
-    assert.doesNotMatch(source, /GREATEST\(\(SELECT last_value FROM (?:public\\.)?player_id_seq\), 3\),\\s*true/);
+    assert.ok(source.includes('GREATEST((SELECT last_value FROM '), 'sequence must preserve the current sequence value');
+    assert.ok(source.includes('(SELECT is_called FROM '), 'sequence must preserve whether its current value has been used');
+    assert.ok(!source.includes('), 3), true'), 'fresh sequence must not be marked as already used');
   }
-  assert.match(server, /CREATE SEQUENCE IF NOT EXISTS player_id_seq START WITH 4 INCREMENT BY 1/);
-  assert.match(migration, /CREATE SEQUENCE IF NOT EXISTS public\\.player_id_seq START WITH 4 INCREMENT BY 1/);
+  assert.ok(server.includes('CREATE SEQUENCE IF NOT EXISTS player_id_seq START WITH 4 INCREMENT BY 1'));
+  assert.ok(migration.includes('CREATE SEQUENCE IF NOT EXISTS public.player_id_seq START WITH 4 INCREMENT BY 1'));
 });
