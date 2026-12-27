@@ -29,11 +29,11 @@ BEGIN
   IF EXISTS (
     SELECT 1 FROM public.users
     WHERE (lower(handle) = 'yumitikt' AND lower(username) = 'yumi-creador'
-           AND player_id NOT IN ('CX-CAR0-LlNA', 'CX-CAR0-LlNA--01'))
+           AND (player_id IS NULL OR player_id NOT IN ('CX-CAR0-LlNA', 'CX-CAR0-LlNA--01')))
        OR (lower(username) = 'kary305' AND lower(handle) = 'kary_shaska945'
-           AND player_id NOT IN ('CX-2BR7-TPEC', 'CX-0000-0002'))
+           AND (player_id IS NULL OR player_id NOT IN ('CX-2BR7-TPEC', 'CX-0000-0002')))
        OR (lower(username) = 'test' AND lower(handle) = 'test'
-           AND player_id NOT IN ('CX-A9CT-NPZX', 'CX-0000-0003'))
+           AND (player_id IS NULL OR player_id NOT IN ('CX-A9CT-NPZX', 'CX-0000-0003')))
   ) THEN
     RAISE EXCEPTION 'Un ID actual no coincide con el valor auditado; revisar manualmente.';
   END IF;
@@ -70,6 +70,14 @@ BEGIN
   WHERE lower(username) = 'test'
     AND lower(handle) = 'test'
     AND player_id = 'CX-A9CT-NPZX';
-END $$;
+END $;
+
+-- Reserva el siguiente ID automático después de las cuentas #2 y #3.
+CREATE SEQUENCE IF NOT EXISTS public.player_id_seq START WITH 4 INCREMENT BY 1;
+SELECT setval(
+  'public.player_id_seq',
+  GREATEST((SELECT last_value FROM public.player_id_seq), 3),
+  (SELECT is_called FROM public.player_id_seq)
+);
 
 COMMIT;
