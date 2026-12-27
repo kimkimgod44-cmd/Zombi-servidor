@@ -7,10 +7,10 @@ const MAX_HEALTH = 1000;
 const ALLOWED_TYPES = new Set([0, 1, 2, 3, 4]);
 
 function sanitizeZombieSnapshot(input) {
-  if (!Array.isArray(input)) return null;
+  if (!Array.isArray(input) || input.length > MAX_ZOMBIES) return null;
   const clean = [];
   const ids = new Set();
-  for (const row of input.slice(0, MAX_ZOMBIES)) {
+  for (const row of input) {
     if (!Array.isArray(row) || row.length !== 7) return null;
     const [type, x, y, z, yaw, rawId, health] = row;
     if (!Number.isInteger(type) || !ALLOWED_TYPES.has(type)) return null;
