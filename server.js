@@ -364,7 +364,6 @@ function verifyPage(res, status, title, message) {
 // 4. RUTAS REST: AUTENTICACIÓN, GITHUB, RANKINGS, CLANES
 // ========================================================
 
-const PLAYER_ID_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const newPlayerId = () => createNextPlayerId(pool);
 
 const WELCOME_BG = 'https://kimkimgod44-cmd.github.io/dead-horizon/assets/bienvenida.jpg';
