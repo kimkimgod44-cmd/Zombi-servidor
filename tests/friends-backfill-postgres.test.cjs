@@ -26,6 +26,7 @@ test('PostgreSQL: legacy friend IDs are backfilled only for unique usernames', {
         from_name TEXT NOT NULL,
         to_name TEXT NOT NULL,
         status TEXT NOT NULL,
+        created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
         from_user_id INTEGER,
         to_user_id INTEGER
       )
