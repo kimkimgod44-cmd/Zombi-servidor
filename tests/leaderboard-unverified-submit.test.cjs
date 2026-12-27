@@ -20,3 +20,17 @@ test('leaderboard refuses to persist client-submitted match statistics', () => {
   assert.doesNotMatch(route, /INSERT\s+INTO\s+global_leaderboard/i);
   assert.doesNotMatch(route, /pool\.query\s*\(/);
 });
+
+
+test('global leaderboard never publishes historical client-only scores', () => {
+  const start = server.indexOf("app.get('/api/leaderboard'");
+  const end = server.indexOf("// Guardar puntaje en el ranking", start);
+  const route = server.slice(start, end);
+  assert.notEqual(start, -1, 'leaderboard read route exists');
+  assert.notEqual(end, -1, 'leaderboard route boundary exists');
+  assert.match(route, /leaderboard:\s*\[\]/);
+  assert.match(route, /verified:\s*false/);
+  assert.match(route, /pendingServerValidation:\s*true/);
+  assert.doesNotMatch(route, /SELECT\s+.*global_leaderboard/i);
+  assert.doesNotMatch(route, /pool\.query\s*\(/);
+});
