@@ -77,7 +77,7 @@ CREATE SEQUENCE IF NOT EXISTS public.player_id_seq START WITH 4 INCREMENT BY 1;
 SELECT setval(
   'public.player_id_seq',
   GREATEST((SELECT last_value FROM public.player_id_seq), 3),
-  (SELECT is_called FROM public.player_id_seq)
+  true
 );
 
 COMMIT;
