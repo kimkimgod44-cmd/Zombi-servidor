@@ -1551,6 +1551,37 @@ app.put('/api/data/:key', async (req, res) => {
 });
 
 
+
+// ===== MONEDA UNICA + REGALOS =====
+app.post('/api/coins/migrate', async (req, res) => {
+  const auth = requireAuth(req, res); if (!auth) return;
+  if (!requireDB(res)) return;
+  const amount = Math.max(0, Math.min(200000, Math.floor(Number((req.body||{}).amount) || 0)));
+  const key = 'coinsMigrated.v1';
+  const done = await pool.query('SELECT value FROM user_data WHERE user_id=$1 AND data_key=$2', [auth.id, key]);
+  if (done.rows[0]) {
+    const u = await pool.query('SELECT coins FROM users WHERE id=$1', [auth.id]);
+    return res.json({ success: true, already: true, coins: u.rows[0].coins ?? 350 });
+  }
+  const u = await pool.query('UPDATE users SET coins = COALESCE(coins,350) + $2 WHERE id=$1 RETURNING coins', [auth.id, amount]);
+  await pool.query('INSERT INTO user_data (user_id, data_key, value) VALUES ($1,$2,$3) ON CONFLICT (user_id, data_key) DO UPDATE SET value=$3', [auth.id, key, JSON.stringify({ amount, at: Date.now() })]);
+  res.json({ success: true, migrated: amount, coins: u.rows[0].coins });
+});
+app.post('/api/coins/gift', async (req, res) => {
+  const auth = requireAuth(req, res); if (!auth) return;
+  if (!requireDB(res)) return;
+  const to = String((req.body||{}).to || '').trim();
+  const amount = Math.floor(Number((req.body||{}).amount) || 0);
+  if (!to || amount <= 0 || amount > 150) return res.status(400).json({ error: 'Solo puedes enviar de 1 a 150 monedas por regalo.' });
+  const dest = await pool.query('SELECT id FROM users WHERE lower(username)=lower($1) OR lower(handle)=lower($1) LIMIT 1', [to]);
+  if (!dest.rows[0] || dest.rows[0].id === auth.id) return res.status(404).json({ error: 'Ese jugador no existe o eres tú.' });
+  const debit = await pool.query('UPDATE users SET coins = COALESCE(coins,350) - $2 WHERE id=$1 AND COALESCE(coins,350) >= $2 RETURNING coins', [auth.id, amount]);
+  if (!debit.rows[0]) return res.status(400).json({ error: 'No tienes monedas suficientes.' });
+  await pool.query('UPDATE users SET coins = COALESCE(coins,350) + $2 WHERE id=$1', [dest.rows[0].id, amount]);
+  await pool.query('INSERT INTO mails (user_id, subject, gold) VALUES ($1,$2,0)', [dest.rows[0].id, '🪙 Un amigo te envió ' + amount + ' monedas']);
+  res.json({ success: true, coins: debit.rows[0].coins, sent: amount });
+});
+
 // ===== ADMIN =====
 const ADMIN_EMAILS = (process.env.ADMIN_EMAILS || 'kimkimgod44@gmail.com').split(',').map((e) => e.trim().toLowerCase()).filter(Boolean);
 async function requireAdmin(req, res) {
