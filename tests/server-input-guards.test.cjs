@@ -54,3 +54,11 @@ test('rejects malformed, oversized, and invalid-quantity inventory slots', () =>
   ];
   for (const saveData of invalid) assert.equal(validateCloudSave({ saveData }).ok, false);
 });
+
+test('keeps the embedded save id aligned with its cloud slot', () => {
+  assert.equal(validateCloudSave({ slot: 'auto', saveData: { id: 'auto' } }).ok, true);
+  assert.equal(validateCloudSave({ slot: 'auto', saveData: { id: 'slot_2' } }).ok, false);
+  assert.equal(validateCloudSave({ slot: 'auto', saveData: { id: 7 } }).ok, false);
+  // Legacy payloads without an embedded id remain accepted.
+  assert.equal(validateCloudSave({ slot: 'auto', saveData: { stats: { kills: 1 } } }).ok, true);
+});
