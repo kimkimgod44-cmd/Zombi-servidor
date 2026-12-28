@@ -1,12 +1,12 @@
 'use strict';
 
 const SHOP_CATALOG = Object.freeze([
-  Object.freeze({ id: 'neon', name: 'Cyberpunk Neón', price: 200, category: 'banner', description: 'Estilo nocturno de alta tecnología para tu perfil.', css: 'linear-gradient(120deg,#0f2027,#203a43,#2c5364)' }),
-  Object.freeze({ id: 'gold', name: 'Oro de Élite', price: 350, category: 'banner', description: 'Brillo metálico dorado para supervivientes legendarios.', css: 'linear-gradient(120deg,#5a3f11,#c59b27,#f6d365)' }),
-  Object.freeze({ id: 'crimson', name: 'Carmesí Radioactivo', price: 250, category: 'banner', description: 'Rojo vivo con textura de advertencia biológica.', css: 'linear-gradient(120deg,#430d0d,#8f1d1d,#e52d27)' }),
-  Object.freeze({ id: 'toxic', name: 'Zona Biohazard', price: 180, category: 'banner', description: 'Verde militar con residuos tóxicos.', css: 'linear-gradient(120deg,#1d2b12,#6f9c2a)' }),
-  Object.freeze({ id: 'void', name: 'Vacío Cósmico', price: 400, category: 'banner', description: 'Fondo oscuro con gradiente nebulosa profunda.', css: 'linear-gradient(120deg,#090a0f,#1b1f3a,#4c2b64)' }),
-  Object.freeze({ id: 'ice', name: 'Escarcha Polar', price: 180, category: 'banner', description: 'Hielo glacial para un perfil gélido y táctico.', css: 'linear-gradient(120deg,#122430,#5f8fa8)' }),
+  Object.freeze({ id: 'neon', name: 'Cyberpunk Neón', price: 200, category: 'banner', description: 'Estilo nocturno de alta tecnología para tu perfil.', css: 'url(assets/banners/img02.jpg) center/cover no-repeat' }),
+  Object.freeze({ id: 'gold', name: 'Oro de Élite', price: 350, category: 'banner', description: 'Brillo metálico dorado para supervivientes legendarios.', css: 'url(assets/banners/img03.jpg) center/cover no-repeat' }),
+  Object.freeze({ id: 'crimson', name: 'Carmesí Radioactivo', price: 250, category: 'banner', description: 'Rojo vivo con textura de advertencia biológica.', css: 'url(assets/banners/img04.jpg) center/cover no-repeat' }),
+  Object.freeze({ id: 'toxic', name: 'Zona Biohazard', price: 180, category: 'banner', description: 'Verde militar con residuos tóxicos.', css: 'url(assets/banners/img05.jpg) center/cover no-repeat' }),
+  Object.freeze({ id: 'void', name: 'Vacío Cósmico', price: 400, category: 'banner', description: 'Fondo oscuro con gradiente nebulosa profunda.', css: 'url(assets/banners/img07.jpg) center/cover no-repeat' }),
+  Object.freeze({ id: 'ice', name: 'Escarcha Polar', price: 180, category: 'banner', description: 'Hielo glacial para un perfil gélido y táctico.', css: 'url(assets/banners/img08.jpg) center/cover no-repeat' }),
   Object.freeze({ id: 'nv', name: 'Mira nocturna 3×', price: 350, category: 'gear', description: 'Desbloqueo de mira nocturna.', css: null }),
   Object.freeze({ id: 'sup', name: 'Silenciador universal', price: 250, category: 'gear', description: 'Desbloqueo del silenciador universal.', css: null }),
 Object.freeze({ id: 'pin01', name: 'Pin 01', price: 150, category: 'banner', description: 'Diseño exclusivo pin para tu perfil (01).', css: 'url(assets/pins/04186fe77ac17ee679e4408b4db207ef.webp) center/cover no-repeat' }),
