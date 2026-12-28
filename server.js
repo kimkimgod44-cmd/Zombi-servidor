@@ -1709,9 +1709,10 @@ wss.on('connection', (ws) => {
           return;
         }
       } else {
-        // Los invitados no pueden elegir el nombre de una cuenta existente.
-        me.username = 'Invitado_' + me.id.slice(-6);
-        me.authenticated = false;
+        // No existe modo invitado: el servidor no admite jugadores anónimos.
+        sendTo(ws, { type: 'auth_error', error: 'Debes iniciar sesión con una cuenta para jugar.' });
+        ws.close(4401, 'Authentication required');
+        return;
       }
       me.joined = true;
       me.avatar = String(msg.avatar || me.avatar || '').slice(0, 16);
