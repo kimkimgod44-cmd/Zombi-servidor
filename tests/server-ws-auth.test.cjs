@@ -49,3 +49,21 @@ test('rejects database identity mismatches and blank usernames', async () => {
     /valid username/
   );
 });
+
+
+test('requires a non-empty authenticated socket token', () => {
+  const { requireSocketToken } = require('../server-ws-auth.cjs');
+  assert.equal(requireSocketToken('  signed-token  '), 'signed-token');
+  assert.throws(() => requireSocketToken(''), /Missing session token/);
+  assert.throws(() => requireSocketToken('   '), /Missing session token/);
+});
+
+test('rejects accounts that are no longer verified', async () => {
+  await assert.rejects(
+    resolveSocketIdentity('valid-token', {
+      verify: () => ({ id: 42 }),
+      findUser: async (id) => ({ id, username: 'Player', verified: false })
+    }),
+    /Account is not verified/
+  );
+});

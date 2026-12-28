@@ -17,7 +17,7 @@ const jwt = require('jsonwebtoken');
 const nodemailer = require('nodemailer');
 const { validateUsersSchema } = require('./db-schema-guard.cjs');
 const { createDatabaseConfig } = require('./server-db-config.cjs');
-const { resolveSocketIdentity } = require('./server-ws-auth.cjs');
+const { requireSocketToken, resolveSocketIdentity } = require('./server-ws-auth.cjs');
 const { findUniqueSocketRecipient } = require('./server-ws-routing.cjs');
 const { checkRoomAdmission } = require('./server-ws-room.cjs');
 const { createSocketRateLimiter } = require('./server-ws-rate-limit.cjs');
@@ -1685,15 +1685,21 @@ wss.on('connection', (ws) => {
     if (msg.type === 'join') {
       // Una conexión solo puede fijar su identidad una vez.
       if (me.joined) return;
-      const suppliedToken = String(msg.token || '').trim();
-      if (suppliedToken) {
-        try {
-          if (!dbReady) throw new Error('Database unavailable');
-          const identity = await resolveSocketIdentity(suppliedToken, {
+      let suppliedToken;
+      try {
+        suppliedToken = requireSocketToken(msg.token);
+      } catch (_) {
+        sendTo(ws, { type: 'auth_error', error: 'Debes iniciar sesión con una cuenta para jugar.' });
+        ws.close(4401, 'Authentication required');
+        return;
+      }
+      try {
+        if (!dbReady) throw new Error('Database unavailable');
+        const identity = await resolveSocketIdentity(suppliedToken, {
             verify: (token) => jwt.verify(token, JWT_SECRET),
             findUser: async (accountId) => {
               const result = await pool.query(
-                'SELECT id, username FROM users WHERE id = $1 LIMIT 1',
+                'SELECT id, username, verified FROM users WHERE id = $1 LIMIT 1',
                 [accountId]
               );
               return result.rows[0] || null;
@@ -1702,16 +1708,11 @@ wss.on('connection', (ws) => {
           if (clients.get(ws) !== me || ws.readyState !== WebSocket.OPEN) return;
           me.accountId = identity.accountId;
           me.username = identity.username;
-          me.authenticated = true;
-        } catch (e) {
-          sendTo(ws, { type: 'auth_error', error: 'Sesión no válida. Vuelve a iniciar sesión.' });
-          ws.close(4001, 'Invalid authentication');
-          return;
-        }
-      } else {
-        // Los invitados no pueden elegir el nombre de una cuenta existente.
-        me.username = 'Invitado_' + me.id.slice(-6);
-        me.authenticated = false;
+        me.authenticated = true;
+      } catch (e) {
+        sendTo(ws, { type: 'auth_error', error: 'Sesión no válida. Vuelve a iniciar sesión.' });
+        ws.close(4001, 'Invalid authentication');
+        return;
       }
       me.joined = true;
       me.avatar = String(msg.avatar || me.avatar || '').slice(0, 16);
