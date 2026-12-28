@@ -36,3 +36,13 @@ test('expired downed state cannot be revived and clear resets the state', () => 
   assert.equal(target.downedAt, null);
   assert.equal(canRevivePlayer(sender, target, 2000, 3.4), false);
 });
+
+
+test('clients cannot clear their own downed state with revive_up', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const source = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
+  assert.equal(/if\\s*\\(msg\\.type\\s*===\\s*['"]revive_up['"]\\)/.test(source), false);
+  assert.match(source, /clearPlayerDowned\\(target\\)/);
+  assert.match(source, /broadcastRoom\\(room, \\{ type: ['"]revive_up['"], id: target\\.id/);
+});
