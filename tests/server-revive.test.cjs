@@ -42,7 +42,7 @@ test('clients cannot clear their own downed state with revive_up', () => {
   const fs = require('node:fs');
   const path = require('node:path');
   const source = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
-  assert.equal(/if\\s*\\(msg\\.type\\s*===\\s*['"]revive_up['"]\\)/.test(source), false);
-  assert.match(source, /clearPlayerDowned\\(target\\)/);
-  assert.match(source, /broadcastRoom\\(room, \\{ type: ['"]revive_up['"], id: target\\.id/);
+  assert.equal(/if\s*\(msg\.type\s*===\s*['"]revive_up['"]\)/.test(source), false);
+  assert.match(source, /clearPlayerDowned\(target\)/);
+  assert.match(source, /broadcastRoom\(room, \{ type: ['"]revive_up['"], id: target\.id/);
 });
