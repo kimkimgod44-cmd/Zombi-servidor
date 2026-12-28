@@ -1996,6 +1996,25 @@ wss.on('connection', (ws) => {
       return;
     }
 
+    if (msg.type === 'room_invite') {
+      if (!allowSocketAction(me, 'room-invite', 10, 60_000)) return sendTo(ws, { type: 'invite_error', error: 'Espera un momento antes de invitar de nuevo.' });
+      const code = String(msg.code || '').trim().toUpperCase();
+      const wanted = String(msg.target || '').trim().toLowerCase();
+      if (!me.authenticated || !code || !wanted || me.room !== code) {
+        return sendTo(ws, { type: 'invite_error', error: 'Primero crea o entra a una sala.' });
+      }
+      let sent = false;
+      for (const [w, c] of clients) {
+        if (w !== ws && c.authenticated && String(c.username || '').toLowerCase() === wanted) {
+          sendTo(w, { type: 'room_invite', from: me.username, code });
+          sent = true;
+        }
+      }
+      return sendTo(ws, sent
+        ? { type: 'invite_sent', target: msg.target }
+        : { type: 'invite_error', error: 'Ese amigo no está conectado ahora.' });
+    }
+
     if (msg.type === 'spectate_friend') {
       if (!allowSocketAction(me, 'spectate-friend', 6, 60_000)) return sendTo(ws, { type: 'spectate_error', error: 'Espera un momento antes de volver a solicitar acceso.' });
       const wanted = String(msg.target || '').trim().toLowerCase();
