@@ -815,6 +815,26 @@ app.get('/api/users/profile', async (req, res) => {
       );
       if (led.rows.length && led.rows[0].save_data) stats = aggregateMatchLedger(led.rows[0].save_data);
     } catch (e) { stats = null; }
+    if (!stats || !stats.matches) {
+      // Respaldo: resumen público que el propio jugador sube al entrar/jugar.
+      // Cubre cuentas anteriores al registro por partidas.
+      try {
+        const pub = await pool.query(
+          "SELECT value FROM user_data WHERE user_id = $1 AND data_key = 'cloneXit.stats.v1' LIMIT 1",
+          [u.id]
+        );
+        const v = pub.rows.length ? pub.rows[0].value : null;
+        if (v && typeof v === 'object') {
+          const num = (x) => Math.max(0, Math.min(100000000, Math.floor(Number(x) || 0)));
+          const fallback = {
+            kills: num(v.kills), matches: num(v.matches), deaths: num(v.deaths),
+            bestStreak: num(v.bestStreak), victories: num(v.victories),
+            days: num(v.days), timeSeconds: num(v.timeSeconds)
+          };
+          if (!stats || fallback.matches > (stats.matches || 0)) stats = fallback;
+        }
+      } catch (e) { /* sin resumen público */ }
+    }
     let bio = '';
     let banner = 'default';
     try {
@@ -1461,7 +1481,7 @@ app.post('/api/mail/claim', economyRateLimit, async (req, res) => {
 // ========================================================
 // DATOS DEL JUGADOR (logros y progreso del navegador, solo claves permitidas)
 // ========================================================
-const USER_DATA_KEYS = new Set(['cloneXit.achv95.v1', 'cloneXit.friends.v1', 'cloneXit.skills.v1', 'cloneXit.profileExtra.v1', 'cloneXit.stash.v1']);
+const USER_DATA_KEYS = new Set(['cloneXit.achv95.v1', 'cloneXit.friends.v1', 'cloneXit.skills.v1', 'cloneXit.profileExtra.v1', 'cloneXit.stash.v1', 'cloneXit.stats.v1']);
 
 // Gasto de Bolsa de Oro: el servidor descuenta solo si el saldo alcanza.
 app.post('/api/gold/spend', economyRateLimit, async (req, res) => {
