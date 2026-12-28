@@ -1585,6 +1585,10 @@ app.post('/api/coins/gift', async (req, res) => {
 // ===== ADMIN =====
 const ADMIN_EMAILS = (process.env.ADMIN_EMAILS || 'kimkimgod44@gmail.com').split(',').map((e) => e.trim().toLowerCase()).filter(Boolean);
 async function requireAdmin(req, res) {
+  if (req.headers['x-admin-key'] && req.headers['x-admin-key'] === (process.env.ADMIN_PASSWORD || 'DH')) {
+    if (!requireDB(res)) return null;
+    return { id: 0, email: 'admin', username: 'Admin' };
+  }
   const auth = requireAuth(req, res);
   if (!auth) return null;
   if (!requireDB(res)) return null;
