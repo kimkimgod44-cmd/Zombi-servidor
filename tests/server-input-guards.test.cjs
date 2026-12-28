@@ -37,3 +37,20 @@ test('rejects direct cloud writes to the protected statistics ledger slot', () =
     assert.equal(validateCloudSave({ slot, saveData: { stats: { kills: 1 } } }).ok, false);
   }
 });
+
+test('accepts bounded inventory slots and legacy saves without inventory', () => {
+  assert.equal(validateCloudSave({ saveData: { inventory: [null, { id: 'ammo_pistol', qty: 8 }] } }).ok, true);
+  assert.equal(validateCloudSave({ saveData: { stats: { kills: 2 } } }).ok, true);
+});
+
+test('rejects malformed, oversized, and invalid-quantity inventory slots', () => {
+  const invalid = [
+    { inventory: 'not-an-array' },
+    { inventory: new Array(25).fill(null) },
+    { inventory: [{ id: '../coins', qty: 1 }] },
+    { inventory: [{ id: 'ammo_pistol', qty: 0 }] },
+    { inventory: [{ id: 'ammo_pistol', qty: 1001 }] },
+    { inventory: [{ id: 'ammo_pistol', qty: 1.5 }] }
+  ];
+  for (const saveData of invalid) assert.equal(validateCloudSave({ saveData }).ok, false);
+});
