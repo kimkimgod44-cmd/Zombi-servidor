@@ -1583,6 +1583,27 @@ function sendTo(ws, data) {
   if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(data));
 }
 
+// Presencia real: que amigos de este jugador estan conectados ahora mismo
+function friendsPresence(me) {
+  const online = [];
+  if (!me || !me.friends) return online;
+  for (const c of clients.values()) {
+    if (!c || !c.authenticated || c === me) continue;
+    const name = String(c.username || '').toLowerCase();
+    if (name && me.friends.has(name)) online.push({ nick: c.username, inRoom: !!c.room });
+  }
+  return online;
+}
+function notifyFriendsPresence(username, online, inRoom) {
+  const key = String(username || '').toLowerCase();
+  if (!key) return;
+  for (const [w, c] of clients) {
+    if (c && c.friends && c.friends.has(key)) {
+      sendTo(w, { type: 'presence_update', nick: username, online: !!online, inRoom: !!inRoom });
+    }
+  }
+}
+
 function allowSocketAction(client, category, max, windowMs) {
   const identity = client && client.authenticated && Number.isSafeInteger(Number(client.accountId)) && Number(client.accountId) > 0
     ? 'account:' + Number(client.accountId)
@@ -1792,6 +1813,7 @@ wss.on('connection', (ws) => {
         ? rebindDisconnectedSession({ socket: ws, client: me, clients, rooms, now: Date.now() })
         : null;
       sendTo(ws, { type: 'global_history', messages: globalHistory });
+      if (me.authenticated) notifyFriendsPresence(me.username, true, !!me.room);
       if (resumed) {
         const closedRooms = new Set(resumed.closedRooms || []);
         for (const changedRoom of resumed.changedRooms || []) {
@@ -1970,6 +1992,7 @@ wss.on('connection', (ws) => {
     if (msg.type === 'set_friends') {
       const names = Array.isArray(msg.names) ? msg.names : [];
       me.friends = new Set(names.slice(0, 300).map((n) => String(n || '').trim().toLowerCase()).filter(Boolean));
+      sendTo(ws, { type: 'friends_presence', online: friendsPresence(me) });
       return;
     }
 
@@ -2376,6 +2399,7 @@ wss.on('connection', (ws) => {
         return;
       }
     }
+    if (disconnected && disconnected.authenticated) notifyFriendsPresence(disconnected.username, false, false);
     leaveRoom(ws);
     clients.delete(ws);
   });
