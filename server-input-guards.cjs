@@ -26,6 +26,11 @@ function validateCloudSave(input) {
   try { serialized = JSON.stringify(input.saveData); } catch (e) { return { ok: false, error: 'El guardado no se puede procesar.' }; }
   if (serialized.length > 1_000_000) return { ok: false, error: 'El guardado supera el tamaño permitido.' };
   const save = input.saveData;
+  // Keep the database slot and the embedded save identity aligned. Older
+  // payloads without an embedded id remain accepted for compatibility.
+  if (save.id !== undefined && save.id !== slot) {
+    return { ok: false, error: 'El identificador de la partida no coincide con su espacio de guardado.' };
+  }
   const wave = save.horde?.wave;
   const kills = save.stats?.kills;
   const playTime = save.playTime;
