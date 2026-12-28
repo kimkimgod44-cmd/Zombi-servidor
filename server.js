@@ -2230,12 +2230,8 @@ wss.on('connection', (ws) => {
       broadcastRoom(room, { type: 'revive_downed', id: me.id, username: me.username, x: me.downedX, z: me.downedZ }, ws);
       return;
     }
-    if (msg.type === 'revive_up') {
-      if (!allowSocketAction(me, 'revive-up', 6, 60_000)) return;
-      clearPlayerDowned(me);
-      broadcastRoom(room, { type: 'revive_up', id: me.id, username: me.username, x: me.x, z: me.z }, ws);
-      return;
-    }
+    // El cliente no puede declararse reanimado por sí mismo.
+    // revive_up solo se emite desde el servidor después de validar revive_do.
     if (msg.type === 'revive_do') {
       if (!allowSocketAction(me, 'revive-do', 4, 60_000)) return;
       const wanted = String(msg.target || '').trim().slice(0, 40).toLowerCase();
