@@ -38,6 +38,22 @@ function validateCloudSave(input) {
       !validCounter(playTime, 1_000_000_000) || !validDistance(distance)) {
     return { ok: false, error: 'El progreso del guardado contiene valores no válidos.' };
   }
+
+  // Inventory shape guard: saves remain backward compatible when older versions
+  // omit inventory, but malformed or oversized slot arrays are rejected.
+  if (save.inventory !== undefined) {
+    if (!Array.isArray(save.inventory) || save.inventory.length > 24) {
+      return { ok: false, error: 'El inventario del guardado no tiene un formato válido.' };
+    }
+    for (const slotEntry of save.inventory) {
+      if (slotEntry === null) continue;
+      if (!slotEntry || typeof slotEntry !== 'object' || Array.isArray(slotEntry) ||
+          typeof slotEntry.id !== 'string' || !/^[a-zA-Z0-9_]{1,40}$/.test(slotEntry.id) ||
+          !Number.isSafeInteger(slotEntry.qty) || slotEntry.qty < 1 || slotEntry.qty > 1000) {
+        return { ok: false, error: 'El inventario contiene una casilla no válida.' };
+      }
+    }
+  }
   return { ok: true, slot, serialized };
 }
 
