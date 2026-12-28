@@ -123,4 +123,22 @@ function mergeMatchLedgers(left, right) {
   return merged;
 }
 
-module.exports = { normalizeMatchLedger, mergeMatchLedgers };
+function aggregateMatchLedger(ledger) {
+  const safe = normalizeMatchLedger(ledger);
+  const stats = { ...safe.legacy };
+  for (const run of Object.values(safe.runs)) {
+    stats.kills += run.kills;
+    stats.days += run.days;
+    stats.timeTotal += run.timeSeconds;
+    stats.distance += run.distance;
+    stats.deaths += run.deathIds.length;
+    if (run.completed) stats.matches += 1;
+    if (run.victory) stats.victories += 1;
+    stats.bestKills = Math.max(stats.bestKills, run.kills);
+    stats.maxDays = Math.max(stats.maxDays, run.days);
+    stats.maxTime = Math.max(stats.maxTime, run.timeSeconds);
+  }
+  return stats;
+}
+
+module.exports = { normalizeMatchLedger, mergeMatchLedgers, aggregateMatchLedger };

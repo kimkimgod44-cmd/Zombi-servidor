@@ -24,7 +24,7 @@ const { createSocketRateLimiter } = require('./server-ws-rate-limit.cjs');
 const { rebindDisconnectedSession, electRoomHost, buildRoomSnapshot } = require('./server-ws-session.cjs');
 const { acceptHostZombieSnapshot, sanitizeZombieSnapshot } = require('./server-ws-zombies.cjs');
 const { removeFriendRelation } = require('./server-friend-relations.cjs');
-const { normalizeMatchLedger, mergeMatchLedgers } = require('./server-match-ledger.cjs');
+const { normalizeMatchLedger, mergeMatchLedgers, aggregateMatchLedger } = require('./server-match-ledger.cjs');
 const { saveMatchLedger } = require('./server-match-ledger-store.cjs');
 const { findAuthUser } = require('./server-auth-lookup.cjs');
 const { listFriendRelations } = require('./server-friends-query.cjs');
@@ -789,6 +789,58 @@ app.get('/api/users/recent', async (req, res) => {
     res.json({ users: r.rows.map((u) => ({ nick: u.username, createdAt: u.created_at })) });
   } catch (err) {
     res.status(500).json({ error: 'No se pudieron cargar las cuentas.' });
+  }
+});
+
+// Perfil público de otro jugador: ID, fecha, estadísticas sincronizadas y
+// descripción/banner. Nunca correo ni datos de partida crudos. Requiere sesión.
+app.get('/api/users/profile', async (req, res) => {
+  const auth = requireAuth(req, res);
+  if (!auth) return;
+  if (!requireDB(res)) return;
+  const nick = String(req.query.nick || '').trim().toLowerCase();
+  if (!nick) return res.status(400).json({ error: 'Falta el nombre del jugador.' });
+  try {
+    const r = await pool.query(
+      'SELECT id, username, player_id, created_at FROM users WHERE lower(username) = $1 AND verified = true LIMIT 1',
+      [nick]
+    );
+    if (!r.rows.length) return res.status(404).json({ error: 'Jugador no encontrado.' });
+    const u = r.rows[0];
+    let stats = null;
+    try {
+      const led = await pool.query(
+        "SELECT save_data FROM cloud_saves WHERE user_id = $1 AND save_slot = 'stats-ledger' LIMIT 1",
+        [u.id]
+      );
+      if (led.rows.length && led.rows[0].save_data) stats = aggregateMatchLedger(led.rows[0].save_data);
+    } catch (e) { stats = null; }
+    let bio = '';
+    let banner = 'default';
+    try {
+      const ex = await pool.query(
+        "SELECT value FROM user_data WHERE user_id = $1 AND data_key = 'cloneXit.profileExtra.v1' LIMIT 1",
+        [u.id]
+      );
+      const v = ex.rows.length ? ex.rows[0].value : null;
+      if (v && typeof v === 'object') {
+        if (typeof v.bio === 'string') bio = v.bio.slice(0, 140);
+        if (typeof v.banner === 'string' && /^[a-z0-9_-]{1,40}$/i.test(v.banner)) banner = v.banner;
+      }
+    } catch (e) { /* sin perfil extra */ }
+    res.json({
+      profile: {
+        nick: u.username,
+        id: u.player_id || ('CX-' + u.id),
+        createdAt: u.created_at,
+        stats,
+        bio,
+        banner
+      }
+    });
+  } catch (err) {
+    console.error('Error en /api/users/profile:', err.message);
+    res.status(500).json({ error: 'No se pudo cargar el perfil.' });
   }
 });
 
