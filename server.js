@@ -244,6 +244,16 @@ async function initDB() {
         created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
       );
       CREATE INDEX IF NOT EXISTS mails_user_idx ON mails (user_id);
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS banned BOOLEAN DEFAULT false;
+      CREATE TABLE IF NOT EXISTS events (
+        id SERIAL PRIMARY KEY,
+        title VARCHAR(120) NOT NULL,
+        description VARCHAR(300) DEFAULT '',
+        gold INTEGER DEFAULT 0,
+        starts_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+        ends_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+      );
     `);
     dbReady = true;
     dbInitError = null;
@@ -1538,6 +1548,65 @@ app.put('/api/data/:key', async (req, res) => {
   } catch (err) {
     res.status(500).json({ error: 'No se pudo guardar.' });
   }
+});
+
+
+// ===== ADMIN =====
+const ADMIN_EMAILS = (process.env.ADMIN_EMAILS || 'kimkimgod44@gmail.com').split(',').map((e) => e.trim().toLowerCase()).filter(Boolean);
+async function requireAdmin(req, res) {
+  const auth = requireAuth(req, res);
+  if (!auth) return null;
+  if (!requireDB(res)) return null;
+  const r = await pool.query('SELECT id, email, username FROM users WHERE id = $1 LIMIT 1', [auth.id]);
+  const u = r.rows[0];
+  if (!u || !ADMIN_EMAILS.includes(String(u.email || '').toLowerCase())) {
+    res.status(403).json({ error: 'Solo la administradora puede entrar aquí.' });
+    return null;
+  }
+  return u;
+}
+app.get('/api/admin/users', async (req, res) => {
+  if (!await requireAdmin(req, res)) return;
+  const q = String(req.query.q || '').trim();
+  const r = q
+    ? await pool.query("SELECT id, email, username, handle, player_id, verified, banned, coins, gold, banner_id FROM users WHERE username ILIKE $1 OR email ILIKE $1 OR handle ILIKE $1 ORDER BY id DESC LIMIT 50", ['%' + q + '%'])
+    : await pool.query('SELECT id, email, username, handle, player_id, verified, banned, coins, gold, banner_id FROM users ORDER BY id DESC LIMIT 50');
+  res.json({ users: r.rows });
+});
+app.get('/api/admin/user/:id', async (req, res) => {
+  if (!await requireAdmin(req, res)) return;
+  const id = Number(req.params.id);
+  const u = await pool.query('SELECT id, email, username, handle, player_id, verified, banned, coins, gold, banner_id FROM users WHERE id = $1', [id]);
+  if (!u.rows[0]) return res.status(404).json({ error: 'Cuenta no encontrada.' });
+  const owned = await pool.query('SELECT item_id, bought_at FROM shop_owned WHERE user_id = $1 ORDER BY bought_at DESC', [id]);
+  const mails = await pool.query('SELECT id, subject, gold, claimed, created_at FROM mails WHERE user_id = $1 ORDER BY created_at DESC LIMIT 20', [id]);
+  res.json({ user: u.rows[0], owned: owned.rows, mails: mails.rows });
+});
+app.post('/api/admin/user/:id/action', async (req, res) => {
+  if (!await requireAdmin(req, res)) return;
+  const id = Number(req.params.id);
+  const { action, amount, subject } = req.body || {};
+  if (action === 'ban') await pool.query('UPDATE users SET banned = true WHERE id = $1', [id]);
+  else if (action === 'unban') await pool.query('UPDATE users SET banned = false WHERE id = $1', [id]);
+  else if (action === 'verify') await pool.query('UPDATE users SET verified = true WHERE id = $1', [id]);
+  else if (action === 'gift-coins') await pool.query('UPDATE users SET coins = COALESCE(coins,350) + $2 WHERE id = $1', [id, Math.max(0, Math.min(100000, Number(amount) || 0))]);
+  else if (action === 'gift-gold') await pool.query('UPDATE users SET gold = COALESCE(gold,0) + $2 WHERE id = $1', [id, Math.max(0, Math.min(100000, Number(amount) || 0))]);
+  else if (action === 'mail') await pool.query('INSERT INTO mails (user_id, subject, gold) VALUES ($1,$2,$3)', [id, String(subject || 'Regalo de Dead Horizon').slice(0, 120), Math.max(0, Math.min(100000, Number(amount) || 0))]);
+  else return res.status(400).json({ error: 'Acción no válida.' });
+  res.json({ success: true, action });
+});
+app.get('/api/events', async (req, res) => {
+  if (!requireDB(res)) return;
+  const r = await pool.query('SELECT id, title, description, gold, starts_at, ends_at FROM events WHERE starts_at <= CURRENT_TIMESTAMP AND (ends_at IS NULL OR ends_at >= CURRENT_TIMESTAMP) ORDER BY starts_at DESC LIMIT 20');
+  res.json({ events: r.rows });
+});
+app.post('/api/admin/events', async (req, res) => {
+  if (!await requireAdmin(req, res)) return;
+  const { title, description, gold, days } = req.body || {};
+  if (!title) return res.status(400).json({ error: 'Ponle título al evento.' });
+  const r = await pool.query('INSERT INTO events (title, description, gold, ends_at) VALUES ($1,$2,$3, CURRENT_TIMESTAMP + ($4 || \' days\')::interval) RETURNING id, title',
+    [String(title).slice(0, 120), String(description || '').slice(0, 300), Math.max(0, Number(gold) || 0), String(Math.max(1, Math.min(60, Number(days) || 7)))]);
+  res.json({ success: true, event: r.rows[0] });
 });
 
 app.get('/api/health', (req, res) => {
