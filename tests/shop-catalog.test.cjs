@@ -17,7 +17,9 @@ test('catalog has unique IDs, positive prices and supported categories', () => {
 test('server prices and equipable banners derive from the same catalog', () => {
   assert.deepEqual(Object.keys(SHOP_PRICES).sort(), SHOP_CATALOG.map((item) => item.id).sort());
   assert.ok(SHOP_BANNERS.has('default'));
-  assert.deepEqual([...SHOP_BANNERS].sort(), ['crimson', 'default', 'gold', 'ice', 'neon', 'toxic', 'void'].sort());
+  const expectedBanners = ['default', ...SHOP_CATALOG.filter((item) => item.category === 'banner').map((item) => item.id)];
+  assert.deepEqual([...SHOP_BANNERS].sort(), expectedBanners.sort());
+  assert.ok(['bnr01', 'bnr14', 'pin01', 'pin15'].every((id) => SHOP_BANNERS.has(id)));
   assert.equal(SHOP_BANNERS.has('nv'), false);
   assert.equal(SHOP_BANNERS.has('sup'), false);
   assert.equal(SHOP_PRICES.nv, 350);

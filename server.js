@@ -2219,6 +2219,28 @@ wss.on('connection', (ws) => {
       return;
     }
 
+    // Estado de horda del anfitrión (v62): solo campos validados al resto de la sala.
+    if (msg.type === 'horde_state') {
+      if (room.host !== me.id) return;
+      if (!allowSocketAction(me, 'horde-state', 12, 5_000)) return;
+      const wave = Number(msg.wave);
+      if (!Number.isInteger(wave) || wave < 0 || wave > 10000) return;
+      broadcastRoom(room, { type: 'horde_state', wave, active: msg.active === true }, ws);
+      return;
+    }
+
+    // Disparos de los invitados (v62): el anfitrión aplica el daño.
+    if (msg.type === 'zombie_hit') {
+      if (!allowSocketAction(me, 'zombie-hit', 60, 1_000)) return;
+      if (typeof msg.id !== 'string' || !msg.id || msg.id.length > 80) return;
+      const amount = Number(msg.amount);
+      if (!Number.isFinite(amount) || amount <= 0 || amount > 4000) return;
+      const hostWs = roomMembers(room).find((w) => clients.get(w)?.id === room.host);
+      if (!hostWs || hostWs === ws) return;
+      sendTo(hostWs, { type: 'zombie_hit', id: msg.id, amount, head: !!msg.head, from: me.username });
+      return;
+    }
+
     // Revivir compañeros caídos
     if (msg.type === 'set_profile') {
       me.avatar = String(msg.avatar || '').slice(0, 16);

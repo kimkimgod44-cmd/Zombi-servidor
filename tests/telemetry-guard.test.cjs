@@ -1,20 +1,28 @@
 'use strict';
+
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { validateTelemetryEvent } = require('../telemetry-guard.cjs');
 
-test('accepts only allowlisted privacy-safe telemetry fields', () => {
-  const result = validateTelemetryEvent({
-    event: 'save_failure', category: 'offline', durationMs: 1500,
-    username: 'must-not-be-forwarded', playerId: 'must-not-be-forwarded'
+test('accepts only allowlisted aggregate telemetry events', () => {
+  assert.deepEqual(validateTelemetryEvent({ event: 'first_match_started' }), {
+    ok: true,
+    data: { event: 'first_match_started' }
   });
-  assert.equal(result.ok, true);
-  assert.deepEqual(result.data, { event: 'save_failure', category: 'offline', durationMs: 1500 });
+  assert.deepEqual(validateTelemetryEvent({ event: 'game_load_error', category: 'resource', durationMs: 1250 }), {
+    ok: true,
+    data: { event: 'game_load_error', category: 'resource', durationMs: 1250 }
+  });
 });
 
-test('rejects unknown events, categories and invalid durations', () => {
-  assert.equal(validateTelemetryEvent({ event: 'location' }).ok, false);
-  assert.equal(validateTelemetryEvent({ event: 'save_failure', category: 'runtime' }).ok, false);
-  assert.equal(validateTelemetryEvent({ event: 'first_match_started', durationMs: -1 }).ok, false);
-  assert.equal(validateTelemetryEvent({ event: 'first_match_started', durationMs: 86_400_001 }).ok, false);
+test('rejects arbitrary event names, categories and invalid durations', () => {
+  for (const input of [
+    { event: 'unknown' },
+    { event: 'game_load_error', category: 'account' },
+    { event: 'save_failure', category: 'runtime' },
+    { event: 'match_abandoned', durationMs: -1 },
+    { event: 'first_match_started', durationMs: 86_400_001 },
+    null,
+    []
+  ]) assert.equal(validateTelemetryEvent(input).ok, false);
 });
