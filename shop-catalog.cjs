@@ -1,8 +1,11 @@
 'use strict';
 
 const SHOP_CATALOG = Object.freeze([
-  Object.freeze({ id: 'nv', name: 'Mira nocturna 3×', price: 350, category: 'gear', description: 'Desbloqueo de mira nocturna.', css: null }),
+  Object.freeze({ id: 'nv', name: 'Mira nocturna 3×', price: 350, category: 'gear', description: 'Desbloqueo de mira nocturna.', css: 'url(assets/items/mira-nocturna.png) center/cover no-repeat' }),
   Object.freeze({ id: 'sup', name: 'Silenciador universal', price: 250, category: 'gear', description: 'Desbloqueo del silenciador universal.', css: null }),
+  Object.freeze({ id: 'agua', name: 'Agua', price: 40, category: 'gear', description: 'Botella de agua para recuperar sed.', css: 'url(assets/items/agua.jpg) center/cover no-repeat' }),
+  Object.freeze({ id: 'coca', name: 'Coca bien fría', price: 60, category: 'gear', description: 'Para el susto.', css: 'url(assets/items/coquita.jpg) center/cover no-repeat' }),
+  Object.freeze({ id: 'municion', name: 'Munición', price: 80, category: 'gear', description: 'Caja de munición común.', css: 'url(assets/items/municion.jpg) center/cover no-repeat' }),
 Object.freeze({ id: 'pin01', name: 'Pin 01', price: 150, category: 'banner', description: 'Diseño exclusivo pin para tu perfil (01).', css: 'url(assets/pins/04186fe77ac17ee679e4408b4db207ef.webp) center/cover no-repeat' }),
   Object.freeze({ id: 'pin02', name: 'Pin 02', price: 180, category: 'banner', description: 'Diseño exclusivo pin para tu perfil (02).', css: 'url(assets/pins/0e24347a50e8f89a1b9a165b867edc72.webp) center/cover no-repeat' }),
   Object.freeze({ id: 'pin03', name: 'Pin 03', price: 200, category: 'banner', description: 'Diseño exclusivo pin para tu perfil (03).', css: 'url(assets/pins/15ce58fe2936da9697804865893b75f5.webp) center/cover no-repeat' }),
