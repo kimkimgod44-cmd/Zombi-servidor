@@ -355,7 +355,7 @@ async function sendVerificationEmail(user) {
     to: user.email,
     subject: 'Verifica tu cuenta - Dead Horizon',
     html: `
-      <div style="background:#111512; color:#e5ede3; padding:20px; font-family:sans-serif;">
+      <div style="background:#0b1020 url(https://dead-horizon-web.onrender.com/assets/lobby-official.jpg) center/cover; color:#e5ede3; padding:28px; font-family:sans-serif;">
         <h2 style="color:#ffd453;">Verifica tu cuenta, ${escapeHtml(user.username)}</h2>
         <p>Haz clic en el botón para activar tu cuenta de <b>Dead Horizon</b>:</p>
         <p><a href="${link}" style="background:#ffd453; color:#111512; padding:12px 18px; text-decoration:none; font-weight:bold; display:inline-block;">VERIFICAR CUENTA</a></p>
@@ -383,7 +383,7 @@ function verifyPage(res, status, title, message) {
 
 const newPlayerId = () => createNextPlayerId(pool);
 
-const WELCOME_BG = 'https://kimkimgod44-cmd.github.io/dead-horizon/assets/bienvenida.jpg';
+const WELCOME_BG = 'https://dead-horizon-web.onrender.com/assets/lobby-official.jpg';
 const WHATSAPP_CANAL = 'https://whatsapp.com/channel/0029VbDDvAt1XquedSsO4w21';
 
 async function sendWelcomeEmail(user) {
@@ -411,7 +411,7 @@ async function sendWelcomeEmail(user) {
             </ol>
             <p style="margin:0 0 22px 0;font-size:15px;line-height:22px;color:#e8e8e8;">📢 <b>Canal oficial y actualizaciones:</b><br><a href="${WHATSAPP_CANAL}" style="color:#ff3b4e;">${WHATSAPP_CANAL}</a></p>
             <p style="margin:0 0 6px 0;font-size:16px;line-height:22px;color:#ffffff;font-weight:bold;">Buena suerte. La vas a necesitar.</p>
-            <p style="margin:0;font-size:12px;line-height:18px;color:#9a9a9a;letter-spacing:1px;">CLONE XIT · APOCALYPSE ZERO</p>
+            <p style="margin:0;font-size:12px;line-height:18px;color:#9a9a9a;letter-spacing:1px;">DEAD HORIZON</p>
           </td>
         </tr>
       </table>
