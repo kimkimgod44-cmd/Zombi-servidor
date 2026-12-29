@@ -228,6 +228,13 @@ async function initDB() {
       ALTER TABLE users ADD COLUMN IF NOT EXISTS coins INTEGER DEFAULT 350;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS banner_id VARCHAR(20) DEFAULT 'default';
       ALTER TABLE users ADD COLUMN IF NOT EXISTS daily_claim DATE;
+      CREATE TABLE IF NOT EXISTS reward_claims (
+        user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+        claim_key VARCHAR(80) NOT NULL,
+        amount INTEGER NOT NULL,
+        claimed_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (user_id, claim_key)
+      );
       CREATE TABLE IF NOT EXISTS shop_owned (
         user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
         item_id VARCHAR(40) NOT NULL,
@@ -1124,6 +1131,31 @@ app.post('/api/shop/daily-claim', economyRateLimit, async (req, res) => {
   } catch (err) {
     res.status(500).json({ error: 'No se pudo reclamar.' });
   }
+});
+
+
+// Recompensas (diaria 7 dias, ruleta, pase, codigos): el servidor decide monto y unicidad.
+app.post('/api/rewards/claim', economyRateLimit, async (req, res) => {
+  const auth = requireAuth(req, res); if (!auth) return;
+  if (!requireDB(res)) return;
+  const type = String((req.body || {}).type || '');
+  const today = new Date().toISOString().slice(0, 10);
+  let key = '', amount = 0;
+  if (type === 'daily7') { const day = Math.max(0, Math.min(6, Number(req.body.day) || 0)); key = 'daily7:' + today; amount = [50,80,100,120,150,200,300][day]; }
+  else if (type === 'wheel') { key = 'wheel:' + today; amount = [20,50,80,100,150,200][Math.floor(Math.random() * 6)]; }
+  else if (type === 'pass') { const lv = Math.max(1, Math.min(10, Number(req.body.level) || 0)); key = 'pass:' + lv; amount = lv * 50; }
+  else if (type === 'code') { const codes = { DEADHORIZON: 200, YUMI: 150, ZOMBIE: 100 }; const code = String(req.body.code || '').trim().toUpperCase(); if (!codes[code]) return res.status(400).json({ error: 'Codigo no valido.' }); key = 'code:' + code; amount = codes[code]; }
+  else return res.status(400).json({ error: 'Recompensa no valida.' });
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const ins = await client.query('INSERT INTO reward_claims (user_id, claim_key, amount) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING RETURNING amount', [auth.id, key, amount]);
+    if (!ins.rows.length) { await client.query('ROLLBACK'); return res.status(409).json({ error: 'Ya reclamado.' }); }
+    const upd = await client.query('UPDATE users SET coins = COALESCE(coins,350) + $2 WHERE id=$1 RETURNING coins', [auth.id, amount]);
+    await client.query('COMMIT');
+    res.json({ success: true, added: amount, coins: upd.rows[0].coins });
+  } catch (e) { await client.query('ROLLBACK'); res.status(500).json({ error: 'No se pudo reclamar.' }); }
+  finally { client.release(); }
 });
 
 // Solicitud de amistad (el usuario que envía se toma de la sesión; el destinatario es un apodo)
