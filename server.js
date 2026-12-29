@@ -233,6 +233,7 @@ async function initDB() {
       ALTER TABLE users ADD COLUMN IF NOT EXISTS kills INTEGER DEFAULT 0;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS matches INTEGER DEFAULT 0;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS victories INTEGER DEFAULT 0;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS badge VARCHAR(30) DEFAULT 'verified';
       CREATE TABLE IF NOT EXISTS reward_claims (
         user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
         claim_key VARCHAR(80) NOT NULL,
@@ -1705,6 +1706,21 @@ app.post('/api/stats/sync', async (req, res) => {
   const victories = Math.max(0, Math.min(100000, Number(b.victories) || 0));
   const r = await pool.query('UPDATE users SET xp=GREATEST(COALESCE(xp,0),$2), kills=GREATEST(COALESCE(kills,0),$3), matches=GREATEST(COALESCE(matches,0),$4), victories=GREATEST(COALESCE(victories,0),$5) WHERE id=$1 RETURNING xp,kills,matches,victories', [auth.id, xp, kills, matches, victories]);
   res.json({ success: true, stats: r.rows[0] });
+});
+app.get('/api/inventory', async (req, res) => {
+  const auth = requireAuth(req, res); if (!auth) return; if (!requireDB(res)) return;
+  const owned = await pool.query('SELECT item_id, bought_at FROM shop_owned WHERE user_id=$1 ORDER BY bought_at DESC', [auth.id]);
+  const u = await pool.query('SELECT coins, gold, badge, verified FROM users WHERE id=$1', [auth.id]);
+  res.json({ success: true, owned: owned.rows, coins: u.rows[0]?.coins, gold: u.rows[0]?.gold, badge: u.rows[0]?.badge, verified: u.rows[0]?.verified });
+});
+app.post('/api/profile/badge', async (req, res) => {
+  const auth = requireAuth(req, res); if (!auth) return; if (!requireDB(res)) return;
+  const badge = String((req.body || {}).badge || 'verified').slice(0, 30);
+  const allowed = ['verified', 'none'];
+  if (auth.id === 11) allowed.push('developer');
+  if (!allowed.includes(badge)) return res.status(403).json({ error: 'Esa insignia no está disponible para tu cuenta.' });
+  await pool.query('UPDATE users SET badge=$2 WHERE id=$1', [auth.id, badge]);
+  res.json({ success: true, badge });
 });
 app.get('/api/events', async (req, res) => {
   if (!requireDB(res)) return;
