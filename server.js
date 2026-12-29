@@ -229,6 +229,10 @@ async function initDB() {
       ALTER TABLE users ADD COLUMN IF NOT EXISTS banner_id VARCHAR(20) DEFAULT 'default';
       ALTER TABLE users ADD COLUMN IF NOT EXISTS daily_claim DATE;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS suspended_until TIMESTAMPTZ;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS xp INTEGER DEFAULT 0;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS kills INTEGER DEFAULT 0;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS matches INTEGER DEFAULT 0;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS victories INTEGER DEFAULT 0;
       CREATE TABLE IF NOT EXISTS reward_claims (
         user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
         claim_key VARCHAR(80) NOT NULL,
@@ -1691,6 +1695,16 @@ app.post('/api/admin/gift-all', async (req, res) => {
   const r = await pool.query('UPDATE users SET coins = COALESCE(coins,350) + $1, gold = COALESCE(gold,0) + $2 WHERE verified = true RETURNING id', [coins, gold]);
   await pool.query("INSERT INTO mails (user_id, subject, gold) SELECT id, $1, 0 FROM users WHERE verified = true", ['Premio para todos: +' + coins + ' monedas' + (gold ? ' y +' + gold + ' oro' : '')]);
   res.json({ success: true, users: r.rows.length, coins, gold });
+});
+app.post('/api/stats/sync', async (req, res) => {
+  const auth = requireAuth(req, res); if (!auth) return; if (!requireDB(res)) return;
+  const b = req.body || {};
+  const xp = Math.max(0, Math.min(1000000, Number(b.xp) || 0));
+  const kills = Math.max(0, Math.min(1000000, Number(b.kills) || 0));
+  const matches = Math.max(0, Math.min(100000, Number(b.matches) || 0));
+  const victories = Math.max(0, Math.min(100000, Number(b.victories) || 0));
+  const r = await pool.query('UPDATE users SET xp=GREATEST(COALESCE(xp,0),$2), kills=GREATEST(COALESCE(kills,0),$3), matches=GREATEST(COALESCE(matches,0),$4), victories=GREATEST(COALESCE(victories,0),$5) WHERE id=$1 RETURNING xp,kills,matches,victories', [auth.id, xp, kills, matches, victories]);
+  res.json({ success: true, stats: r.rows[0] });
 });
 app.get('/api/events', async (req, res) => {
   if (!requireDB(res)) return;
