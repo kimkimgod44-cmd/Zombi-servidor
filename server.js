@@ -1675,7 +1675,7 @@ const { sanitizeTeamSignal } = require('./server-team-signal.cjs');
 const { isValidPlayerId, createNextPlayerId } = require('./server-player-id.cjs');
 
 function roomCode() {
-  const chars = PLAYER_ID_ALPHABET;
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   let c;
   do {
     c = 'CX-' + Array.from(crypto.randomBytes(4), (x) => chars[x % chars.length]).join('');
