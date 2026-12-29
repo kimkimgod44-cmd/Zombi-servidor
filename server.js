@@ -1158,6 +1158,24 @@ app.post('/api/rewards/claim', economyRateLimit, async (req, res) => {
   finally { client.release(); }
 });
 
+
+// Cofres: servidor decide precio y botin, descuenta una sola moneda.
+app.post('/api/chests/open', economyRateLimit, async (req, res) => {
+  const auth = requireAuth(req, res); if (!auth) return;
+  if (!requireDB(res)) return;
+  const type = String((req.body || {}).type || '');
+  const rnd = (a,b) => a + Math.floor(Math.random() * (b - a + 1));
+  const defs = {
+    common: { price: 120, items: () => [{id:'scrap',qty:rnd(30,59)},{id:'ammo_pistol',qty:rnd(12,27)},{id:'bandage',qty:1}] },
+    military: { price: 280, items: () => [{id:'scrap',qty:rnd(70,119)},{id:'ammo_rifle',qty:rnd(30,59)},{id:'medkit',qty:1}] },
+    legendary: { price: 500, items: () => [{id:'scrap',qty:rnd(150,249)},{id:'ammo_rifle',qty:rnd(60,99)},{id:'medkit',qty:2}] },
+  };
+  const def = defs[type]; if (!def) return res.status(400).json({ error: 'Cofre no valido.' });
+  const debit = await pool.query('UPDATE users SET coins = COALESCE(coins,350) - $2 WHERE id=$1 AND COALESCE(coins,350) >= $2 RETURNING coins', [auth.id, def.price]);
+  if (!debit.rows.length) return res.status(402).json({ error: 'Saldo insuficiente.' });
+  res.json({ success: true, price: def.price, coins: debit.rows[0].coins, items: def.items() });
+});
+
 // Solicitud de amistad (el usuario que envía se toma de la sesión; el destinatario es un apodo)
 app.post('/api/friends/request', friendRateLimit, async (req, res) => {
   const auth = requireAuth(req, res);
