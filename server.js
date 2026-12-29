@@ -228,6 +228,7 @@ async function initDB() {
       ALTER TABLE users ADD COLUMN IF NOT EXISTS coins INTEGER DEFAULT 350;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS banner_id VARCHAR(20) DEFAULT 'default';
       ALTER TABLE users ADD COLUMN IF NOT EXISTS daily_claim DATE;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS suspended_until TIMESTAMPTZ;
       CREATE TABLE IF NOT EXISTS reward_claims (
         user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
         claim_key VARCHAR(80) NOT NULL,
@@ -1676,9 +1677,20 @@ app.post('/api/admin/user/:id/action', async (req, res) => {
   else if (action === 'verify') await pool.query('UPDATE users SET verified = true WHERE id = $1', [id]);
   else if (action === 'gift-coins') await pool.query('UPDATE users SET coins = COALESCE(coins,350) + $2 WHERE id = $1', [id, Math.max(0, Math.min(100000, Number(amount) || 0))]);
   else if (action === 'gift-gold') await pool.query('UPDATE users SET gold = COALESCE(gold,0) + $2 WHERE id = $1', [id, Math.max(0, Math.min(100000, Number(amount) || 0))]);
+  else if (action === 'suspend') await pool.query("UPDATE users SET suspended_until = CURRENT_TIMESTAMP + ($2 || ' days')::interval WHERE id = $1", [id, String(Math.max(1, Math.min(365, Number(amount) || 7)))]);
+  else if (action === 'unsuspend') await pool.query('UPDATE users SET suspended_until = NULL WHERE id = $1', [id]);
   else if (action === 'mail') await pool.query('INSERT INTO mails (user_id, subject, gold) VALUES ($1,$2,$3)', [id, String(subject || 'Regalo de Dead Horizon').slice(0, 120), Math.max(0, Math.min(100000, Number(amount) || 0))]);
   else return res.status(400).json({ error: 'Acción no válida.' });
   res.json({ success: true, action });
+});
+app.post('/api/admin/gift-all', async (req, res) => {
+  if (!await requireAdmin(req, res)) return;
+  const coins = Math.max(0, Math.min(100000, Number((req.body || {}).coins) || 0));
+  const gold = Math.max(0, Math.min(100000, Number((req.body || {}).gold) || 0));
+  if (!coins && !gold) return res.status(400).json({ error: 'Pon monedas u oro.' });
+  const r = await pool.query('UPDATE users SET coins = COALESCE(coins,350) + $1, gold = COALESCE(gold,0) + $2 WHERE verified = true RETURNING id', [coins, gold]);
+  await pool.query("INSERT INTO mails (user_id, subject, gold) SELECT id, $1, 0 FROM users WHERE verified = true", ['Premio para todos: +' + coins + ' monedas' + (gold ? ' y +' + gold + ' oro' : '')]);
+  res.json({ success: true, users: r.rows.length, coins, gold });
 });
 app.get('/api/events', async (req, res) => {
   if (!requireDB(res)) return;
