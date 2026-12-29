@@ -107,7 +107,7 @@ const SHOP_CATALOG = Object.freeze([
   Object.freeze({ id: 'wpn:remington_700', name: 'Remington 700', price: 2750, category: 'weapon', description: 'Francotirador · daño 115', css: null }),
   Object.freeze({ id: 'wpn:m40a5', name: 'M40A5', price: 2950, category: 'weapon', description: 'Francotirador · daño 125', css: null }),
   Object.freeze({ id: 'wpn:svd_dragunov', name: 'SVD Dragunov', price: 2100, category: 'weapon', description: 'Francotirador · daño 78', css: null }),
-  Object.freeze({ id: 'wpn:knight's_sr_25', name: "Knight's SR-25", price: 2000, category: 'weapon', description: 'Francotirador · daño 72', css: null }),
+  Object.freeze({ id: 'wpn:knights_sr_25', name: "Knight's SR-25", price: 2000, category: 'weapon', description: 'Francotirador · daño 72', css: null }),
   Object.freeze({ id: 'wpn:m24_sws', name: 'M24 SWS', price: 2850, category: 'weapon', description: 'Francotirador · daño 120', css: null }),
   Object.freeze({ id: 'wpn:dvl_10_saboteur', name: 'DVL-10 Saboteur', price: 2700, category: 'weapon', description: 'Francotirador · daño 110', css: null }),
   Object.freeze({ id: 'wpn:sv_98', name: 'SV-98', price: 3050, category: 'weapon', description: 'Francotirador · daño 130', css: null }),
