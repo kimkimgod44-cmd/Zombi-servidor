@@ -1754,13 +1754,24 @@ function leaveRoom(ws) {
   room.spectators.delete(ws);
   room.watchers.delete(ws);
   if (room.members.size === 0) {
-    for (const w of Array.from(room.spectators)) {
-      const c = clients.get(w);
-      if (c) c.spectating = null;
-      sendTo(w, { type: 'spectate_ended', reason: 'room_closed' });
-    }
-    room.spectators.clear();
-    rooms.delete(room.code);
+    // La sala vacía vive 15 minutos más antes de eliminarse por completo (Yumi, 2026-12-29)
+    room.emptySince = Date.now();
+    room.expiresAt = room.emptySince + 15 * 60 * 1000;
+    room.lastHostName = me.username;
+    room.started = false;
+    if (room._expireTimer) clearTimeout(room._expireTimer);
+    room._expireTimer = setTimeout(() => {
+      if (room.members.size === 0 && rooms.get(room.code) === room) {
+        for (const w of Array.from(room.spectators)) {
+          const c = clients.get(w);
+          if (c) c.spectating = null;
+          sendTo(w, { type: 'spectate_ended', reason: 'room_closed' });
+        }
+        room.spectators.clear();
+        rooms.delete(room.code);
+      }
+    }, 15 * 60 * 1000);
+    if (room._expireTimer.unref) room._expireTimer.unref();
   } else {
     room.revision = (Number(room.revision) || 0) + 1;
     updateZombieStream(room);
@@ -1829,6 +1840,9 @@ function joinRoom(ws, room) {
   // Si la salida anterior cerró esta misma sala, nunca insertar en una referencia huérfana.
   if (rooms.get(room.code) !== room) return false;
   room.members.add(ws);
+  room.emptySince = null; room.expiresAt = null;
+  if (room._expireTimer) { clearTimeout(room._expireTimer); room._expireTimer = null; }
+  if (!roomMembers(room).some((p) => p.id === room.host)) room.host = me.id;
   me.room = room.code;
   me.roomJoinedAt = Date.now();
   me.disconnectedAt = null;
@@ -2038,7 +2052,7 @@ wss.on('connection', (ws) => {
     if (msg.type === 'room_list') {
       if (!allowSocketAction(me, 'room-list', 12, 60_000)) return sendTo(ws, { type: 'room_error', error: 'Estás actualizando la lista demasiado rápido.' });
       const list = Array.from(rooms.values())
-        .filter((r) => r.members.size > 0)
+        .filter((r) => r.members.size > 0 || (r.expiresAt && r.expiresAt > Date.now()))
         .map((r) => {
           const members = roomMembers(r);
           const host = members.find((p) => p.id === r.host);
@@ -2046,7 +2060,8 @@ wss.on('connection', (ws) => {
             code: r.code,
             count: r.members.size,
             names: members.map((p) => p.username).slice(0, MAX_ROOM),
-            host: host ? host.username : '—',
+            host: host ? host.username : (r.lastHostName || '—'),
+            expiresAt: r.members.size === 0 ? r.expiresAt : null,
             mode: r.mode || 'cooperativo',
             difficulty: r.difficulty || 'normal',
             map: r.map || 'original',
