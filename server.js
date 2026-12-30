@@ -34,6 +34,7 @@ const { markPlayerDowned, clearPlayerDowned, canRevivePlayer } = require('./serv
 const { duplicateFriendRequestMessage } = require('./server-friend-request-state.cjs');
 const { validateFriendResponse } = require('./server-friend-response.cjs');
 const { saveIdentityClaims } = require('./server-identity-claims.cjs');
+const { verificationEmail, accountRestrictionEmail, restrictionLoginMessage } = require('./server-email-templates.cjs');
 require('dotenv').config();
 
 const app = express();
@@ -294,13 +295,14 @@ const mailer = nodemailer.createTransport({
 // Envío de correo: usa Resend por HTTPS (Render bloquea SMTP de Gmail en el plan gratis)
 const RESEND_API_KEY = process.env.RESEND_API_KEY || '';
 const MAIL_FROM = process.env.MAIL_FROM || 'Dead Horizon <onboarding@resend.dev>';
+const SUPPORT_EMAIL = process.env.SUPPORT_EMAIL || 'yuki93@muse.ai';
 
-async function sendMail({ to, subject, html }) {
+async function sendMail({ to, subject, html, text }) {
   if (RESEND_API_KEY) {
     const r = await fetch('https://api.resend.com/emails', {
       method: 'POST',
-      headers: { Authorization: `Bearer ${RESEND_API_KEY}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ from: MAIL_FROM, to: [to], subject, html })
+      headers: { Authorization: `Bearer ${RESEND_API_KEY}`, 'Content-Type': 'application/json', 'Accept-Language': 'es' },
+      body: JSON.stringify({ from: MAIL_FROM, reply_to: SUPPORT_EMAIL, to: [to], subject, html, text })
     });
     if (!r.ok) {
       const txt = await r.text();
@@ -308,7 +310,7 @@ async function sendMail({ to, subject, html }) {
     }
     return;
   }
-  await mailer.sendMail({ from: `"Dead Horizon" <${process.env.GMAIL_USER}>`, to, subject, html });
+  await mailer.sendMail({ from: `"Dead Horizon" <${process.env.GMAIL_USER}>`, replyTo: SUPPORT_EMAIL, to, subject, html, text });
 }
 
 const MAIL_CONFIGURED = !!(RESEND_API_KEY || (process.env.GMAIL_USER && process.env.GMAIL_APP_PASSWORD));
@@ -358,30 +360,24 @@ async function sendVerificationEmail(user) {
   );
 
   const link = `${APP_URL}/api/auth/verify?token=${token}`;
-  await sendMail({
-    to: user.email,
-    subject: 'Verifica tu cuenta - Dead Horizon',
-    html: `
-      <div style="background:#0b1020 url(https://dead-horizon-web.onrender.com/assets/lobby-official.jpg) center/cover; color:#e5ede3; padding:28px; font-family:sans-serif;">
-        <h2 style="color:#ffd453;">Verifica tu cuenta, ${escapeHtml(user.username)}</h2>
-        <p>Haz clic en el botón para activar tu cuenta de <b>Dead Horizon</b>:</p>
-        <p><a href="${link}" style="background:#ffd453; color:#111512; padding:12px 18px; text-decoration:none; font-weight:bold; display:inline-block;">VERIFICAR CUENTA</a></p>
-        <p style="font-size:12px; color:#8a9a88;">El enlace caduca en 24 horas. Si no creaste esta cuenta, ignora este correo.</p>
-      </div>
-    `
-  });
+  const mail = verificationEmail({ username: user.username, link, supportEmail: SUPPORT_EMAIL });
+  await sendMail({ to: user.email, ...mail });
 }
 
 function verifyPage(res, status, title, message) {
-  res.status(status).send(`<!doctype html>
+  res.status(status).type('html').send(`<!doctype html>
 <html lang="es"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${escapeHtml(title)}</title></head>
-<body style="background:#111512;color:#e5ede3;font-family:sans-serif;text-align:center;padding:40px 20px;">
-<h2 style="color:#ffd453;">${escapeHtml(title)}</h2>
-<p>${escapeHtml(message)}</p>
-<p><a href="${escapeHtml(GAME_URL)}" style="color:#ffd453;">Volver a Dead Horizon</a></p>
-</body></html>`);
+<meta name="color-scheme" content="dark">
+<title>${escapeHtml(title)} · Dead Horizon</title></head>
+<body style="margin:0;background:#07090b;color:#eef3ec;font-family:Arial,Helvetica,sans-serif;">
+<main style="max-width:560px;margin:48px auto;padding:28px;background:#10151a;border:1px solid #3a3f35;border-radius:12px;text-align:center;box-sizing:border-box;">
+<p style="margin:0 0 10px;font-size:12px;font-weight:bold;letter-spacing:3px;color:#ffd453;">DEAD HORIZON</p>
+<h1 style="margin:0 0 16px;font-size:28px;line-height:34px;color:#ffd453;">${escapeHtml(title)}</h1>
+<p style="margin:0 0 24px;font-size:16px;line-height:24px;">${escapeHtml(message)}</p>
+<p style="margin:0;"><a href="${escapeHtml(GAME_URL)}" style="display:inline-block;background:#ffd453;color:#14100a;padding:13px 22px;border-radius:6px;font-weight:bold;text-decoration:none;">VOLVER A DEAD HORIZON</a></p>
+<p style="margin:22px 0 0;font-size:13px;color:#aeb9ab;">¿Necesitas ayuda? <a href="mailto:${escapeHtml(SUPPORT_EMAIL)}" style="color:#ffd453;">${escapeHtml(SUPPORT_EMAIL)}</a></p>
+</main></body></html>`);
 }
 
 // ========================================================
@@ -427,8 +423,9 @@ async function sendWelcomeEmail(user) {
 </table>`;
   await sendMail({
     to: user.email,
-    subject: '¡Bienvenido al apocalipsis! - Dead Horizon',
-    html
+    subject: `¡Bienvenido al apocalipsis, ${user.username}! · Dead Horizon`,
+    html,
+    text: `¡Bienvenido al apocalipsis, ${user.username}!\n\nTu registro quedó listo. Tu ID de jugador es ${user.player_id}; es único, permanente y puedes compartirlo con tus amigos para que te agreguen.\n\nRevisa tu correo y verifica tu cuenta para guardar tu progreso. Después elige tu calidad gráfica y tu personaje, reúne suministros y llega al punto de extracción antes del anochecer.\n\nCanal oficial y actualizaciones: ${WHATSAPP_CANAL}\n\nBuena suerte. La vas a necesitar.\nEquipo de Dead Horizon`
   });
 }
 
@@ -548,6 +545,9 @@ app.post('/api/auth/login', authRateLimit, async (req, res) => {
     const match = await bcrypt.compare(password, user.password_hash);
     if (!match) return res.status(401).json({ error: 'User o contraseña incorrectos.' });
 
+    const restriction = restrictionLoginMessage(user);
+    if (restriction) return res.status(403).json({ error: restriction, accountRestricted: true });
+
     if (!user.verified) {
       if (!user.email) return res.status(403).json({ error: 'La cuenta no tiene un correo de verificación asociado. Contacta con soporte.' });
       const sentAt = user.verification_sent_at ? new Date(user.verification_sent_at).getTime() : 0;
@@ -649,12 +649,16 @@ app.get('/api/auth/me', async (req, res) => {
   }
   try {
     const result = await pool.query(
-      'SELECT id, email, username, handle, player_id, verified FROM users WHERE id = $1 LIMIT 1',
+      'SELECT id, email, username, handle, player_id, verified, banned, suspended_until FROM users WHERE id = $1 LIMIT 1',
       [userId]
     );
     const user = result.rows[0];
     if (!user || !user.verified) {
       return res.status(401).json({ success: false, error: 'La cuenta ya no está disponible o no está verificada.' });
+    }
+    const restriction = restrictionLoginMessage(user);
+    if (restriction) {
+      return res.status(403).json({ success: false, error: restriction, accountRestricted: true });
     }
     return res.json({
       success: true,
@@ -1678,17 +1682,47 @@ app.get('/api/admin/user/:id', async (req, res) => {
 app.post('/api/admin/user/:id/action', async (req, res) => {
   if (!await requireAdmin(req, res)) return;
   const id = Number(req.params.id);
-  const { action, amount, subject } = req.body || {};
+  const { action, amount, subject, reason } = req.body || {};
+  const target = (await pool.query('SELECT id, email, username FROM users WHERE id = $1 LIMIT 1', [id])).rows[0];
+  if (!target) return res.status(404).json({ error: 'Cuenta no encontrada.' });
+  let suspendedUntil = null;
   if (action === 'ban') await pool.query('UPDATE users SET banned = true WHERE id = $1', [id]);
   else if (action === 'unban') await pool.query('UPDATE users SET banned = false WHERE id = $1', [id]);
   else if (action === 'verify') await pool.query('UPDATE users SET verified = true WHERE id = $1', [id]);
   else if (action === 'gift-coins') await pool.query('UPDATE users SET coins = COALESCE(coins,350) + $2 WHERE id = $1', [id, Math.max(0, Math.min(100000, Number(amount) || 0))]);
   else if (action === 'gift-gold') await pool.query('UPDATE users SET gold = COALESCE(gold,0) + $2 WHERE id = $1', [id, Math.max(0, Math.min(100000, Number(amount) || 0))]);
-  else if (action === 'suspend') await pool.query("UPDATE users SET suspended_until = CURRENT_TIMESTAMP + ($2 || ' days')::interval WHERE id = $1", [id, String(Math.max(1, Math.min(365, Number(amount) || 7)))]);
+  else if (action === 'suspend') {
+    const days = Math.max(1, Math.min(365, Number(amount) || 7));
+    const r = await pool.query("UPDATE users SET suspended_until = CURRENT_TIMESTAMP + ($2 || ' days')::interval WHERE id = $1 RETURNING suspended_until", [id, String(days)]);
+    suspendedUntil = r.rows[0]?.suspended_until || null;
+  }
   else if (action === 'unsuspend') await pool.query('UPDATE users SET suspended_until = NULL WHERE id = $1', [id]);
   else if (action === 'mail') await pool.query('INSERT INTO mails (user_id, subject, gold) VALUES ($1,$2,$3)', [id, String(subject || 'Regalo de Dead Horizon').slice(0, 120), Math.max(0, Math.min(100000, Number(amount) || 0))]);
   else return res.status(400).json({ error: 'Acción no válida.' });
-  res.json({ success: true, action });
+
+  let emailSent = false;
+  let emailWarning = null;
+  if ((action === 'ban' || action === 'suspend') && target.email) {
+    if (!MAIL_CONFIGURED) {
+      emailWarning = 'La sanción se aplicó, pero el correo no está configurado.';
+    } else {
+      try {
+        const mail = accountRestrictionEmail({
+          username: target.username,
+          kind: action,
+          reason,
+          until: suspendedUntil,
+          supportEmail: SUPPORT_EMAIL
+        });
+        await sendMail({ to: target.email, ...mail });
+        emailSent = true;
+      } catch (mailError) {
+        console.error('No se pudo enviar el aviso de sanción:', mailError.message);
+        emailWarning = 'La sanción se aplicó, pero no se pudo enviar el correo de aviso.';
+      }
+    }
+  }
+  res.json({ success: true, action, emailSent, ...(emailWarning ? { emailWarning } : {}) });
 });
 app.post('/api/admin/gift-all', async (req, res) => {
   if (!await requireAdmin(req, res)) return;
