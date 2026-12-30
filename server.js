@@ -927,7 +927,8 @@ app.get('/api/saves/cloud-all', async (req, res) => {
 });
 
 app.get('/api/verified', (req, res) => {
-  const nicks = String(process.env.VERIFIED_NICKS || '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
+  // Yuki-cuenta-test solo lleva insignia DESARROLLADOR, nunca verificado.
+  const nicks = String(process.env.VERIFIED_NICKS || '').split(',').map((x) => x.trim().toLowerCase()).filter((x) => x && x !== 'yuki-test' && x !== 'yuki-cuenta-test');
   res.json({ ids: [], nicks });
 });
 
@@ -1711,13 +1712,13 @@ app.get('/api/inventory', async (req, res) => {
   const auth = requireAuth(req, res); if (!auth) return; if (!requireDB(res)) return;
   const owned = await pool.query('SELECT item_id, bought_at FROM shop_owned WHERE user_id=$1 ORDER BY bought_at DESC', [auth.id]);
   const u = await pool.query('SELECT coins, gold, badge, verified FROM users WHERE id=$1', [auth.id]);
-  res.json({ success: true, owned: owned.rows, coins: u.rows[0]?.coins, gold: u.rows[0]?.gold, badge: u.rows[0]?.badge, verified: u.rows[0]?.verified });
+  res.json({ success: true, owned: owned.rows, coins: u.rows[0]?.coins, gold: u.rows[0]?.gold, badge: auth.id === 11 ? 'developer' : u.rows[0]?.badge, verified: auth.id === 11 ? false : u.rows[0]?.verified });
 });
 app.post('/api/profile/badge', async (req, res) => {
   const auth = requireAuth(req, res); if (!auth) return; if (!requireDB(res)) return;
   const badge = String((req.body || {}).badge || 'verified').slice(0, 30);
-  const allowed = ['verified', 'none'];
-  if (auth.id === 11) allowed.push('developer');
+  // La cuenta desarrolladora (id 11) solo puede usar DESARROLLADOR o ninguna.
+  const allowed = auth.id === 11 ? ['developer', 'none'] : ['verified', 'none'];
   if (!allowed.includes(badge)) return res.status(403).json({ error: 'Esa insignia no está disponible para tu cuenta.' });
   await pool.query('UPDATE users SET badge=$2 WHERE id=$1', [auth.id, badge]);
   res.json({ success: true, badge });
