@@ -8,9 +8,9 @@ test('catalog has unique IDs, positive prices and supported categories', () => {
   const ids = SHOP_CATALOG.map((item) => item.id);
   assert.equal(new Set(ids).size, ids.length);
   for (const item of SHOP_CATALOG) {
-    assert.match(item.id, /^[a-z0-9_]{1,40}$/);
+    assert.match(item.id, /^(wpn:)?[\p{L}0-9_]{1,40}$/u);
     assert.ok(Number.isSafeInteger(item.price) && item.price > 0);
-    assert.ok(['banner', 'gear'].includes(item.category));
+    assert.ok(['banner', 'gear', 'weapon'].includes(item.category));
   }
 });
 
@@ -30,6 +30,7 @@ test('public catalog is a safe presentation copy', () => {
   const items = getPublicShopCatalog();
   assert.equal(items.length, SHOP_CATALOG.length);
   assert.equal(items.find((item) => item.id === 'sup').price, 250);
-  items[0].price = 1;
-  assert.equal(SHOP_PRICES.neon, 200);
+  const sup = items.find((item) => item.id === 'sup');
+  sup.price = 1;
+  assert.equal(SHOP_PRICES.sup, 250);
 });

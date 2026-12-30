@@ -21,6 +21,7 @@ const { requireSocketToken, resolveSocketIdentity } = require('./server-ws-auth.
 const { findUniqueSocketRecipient } = require('./server-ws-routing.cjs');
 const { checkRoomAdmission } = require('./server-ws-room.cjs');
 const { createSocketRateLimiter } = require('./server-ws-rate-limit.cjs');
+const { MAX_PLAYERS, activePlayers, fitsWithinLimit } = require('./server-capacity.cjs');
 const { rebindDisconnectedSession, electRoomHost, buildRoomSnapshot } = require('./server-ws-session.cjs');
 const { acceptHostZombieSnapshot, sanitizeZombieSnapshot } = require('./server-ws-zombies.cjs');
 const { removeFriendRelation } = require('./server-friend-relations.cjs');
@@ -1744,6 +1745,8 @@ app.get('/api/health', (req, res) => {
     database: ready ? 'ready' : 'unavailable',
     reason: ready ? null : (dbInitError || 'db_not_configured'),
     game: 'Dead Horizon Multiplayer Server',
+    players: typeof wss !== 'undefined' ? activePlayers(wss) : 0,
+    maxPlayers: MAX_PLAYERS,
     time: new Date()
   });
 });
@@ -1965,6 +1968,12 @@ function joinRoom(ws, room) {
 }
 
 wss.on('connection', (ws) => {
+  // Límite global: máximo 100 jugadores conectados a la vez.
+  if (!fitsWithinLimit(wss)) {
+    try { ws.send(JSON.stringify({ type: 'server_full', error: 'Servidor lleno: ya hay 100 jugadores conectados. Intenta en unos minutos.', players: MAX_PLAYERS, maxPlayers: MAX_PLAYERS })); } catch (e) { /* socket cerrado */ }
+    ws.close(4429, 'Server full: 100 players');
+    return;
+  }
   ws.isAlive = true;
   ws.on('pong', () => { ws.isAlive = true; });
   const id = 'p_' + crypto.randomBytes(4).toString('hex');
