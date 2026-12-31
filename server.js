@@ -434,7 +434,7 @@ async function sendWelcomeEmail(user) {
 // autenticación por sí solo: el acceso desarrollador además exige la clave de
 // servidor y una cuenta de prueba existente permitida por id.
 const TEST_WEB_ORIGIN = 'https://dead-horizon-web-test.onrender.com';
-const DEVELOPER_ACCOUNT_IDS = new Set([11, 12]);
+const DEVELOPER_ACCOUNT_IDS = new Set([11, 12, 13]);
 const isTestWebOrigin = (req) => String(req.headers.origin || '') === TEST_WEB_ORIGIN;
 function developerKeyMatches(candidate) {
   const configured = String(process.env.DH_DEVELOPER_LOGIN_KEY || '');
@@ -1807,13 +1807,13 @@ app.get('/api/inventory', async (req, res) => {
   const auth = requireAuth(req, res); if (!auth) return; if (!requireDB(res)) return;
   const owned = await pool.query('SELECT item_id, bought_at FROM shop_owned WHERE user_id=$1 ORDER BY bought_at DESC', [auth.id]);
   const u = await pool.query('SELECT coins, gold, badge, verified FROM users WHERE id=$1', [auth.id]);
-  res.json({ success: true, owned: owned.rows, coins: u.rows[0]?.coins, gold: u.rows[0]?.gold, badge: [11, 12].includes(auth.id) ? 'developer' : u.rows[0]?.badge, verified: [11, 12].includes(auth.id) ? false : u.rows[0]?.verified });
+  res.json({ success: true, owned: owned.rows, coins: u.rows[0]?.coins, gold: u.rows[0]?.gold, badge: [11, 12, 13].includes(auth.id) ? 'developer' : u.rows[0]?.badge, verified: [11, 12, 13].includes(auth.id) ? false : u.rows[0]?.verified });
 });
 app.post('/api/profile/badge', async (req, res) => {
   const auth = requireAuth(req, res); if (!auth) return; if (!requireDB(res)) return;
   const badge = String((req.body || {}).badge || 'verified').slice(0, 30);
   // Las cuentas desarrolladoras (id 11 y 12) solo pueden usar DESARROLLADOR o ninguna.
-  const allowed = [11, 12].includes(auth.id) ? ['developer', 'none'] : ['verified', 'none'];
+  const allowed = [11, 12, 13].includes(auth.id) ? ['developer', 'none'] : ['verified', 'none'];
   if (!allowed.includes(badge)) return res.status(403).json({ error: 'Esa insignia no está disponible para tu cuenta.' });
   await pool.query('UPDATE users SET badge=$2 WHERE id=$1', [auth.id, badge]);
   res.json({ success: true, badge });
