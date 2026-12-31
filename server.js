@@ -511,6 +511,13 @@ app.post('/api/auth/register', authRateLimit, async (req, res) => {
       await sendVerificationEmail(user);
     } catch (mailError) {
       console.error('No se pudo enviar la verificación:', mailError.message);
+      if (fromTestWeb) {
+        return res.status(201).json({
+          success: true,
+          requiresVerification: true,
+          message: 'Cuenta creada. No se pudo enviar el correo de verificación; inicia sesión más tarde para reenviarlo.'
+        });
+      }
       return res.status(503).json({ error: 'La cuenta se creó, pero no se pudo enviar el correo. Intenta iniciar sesión más tarde para reenviar la verificación.' });
     }
 
