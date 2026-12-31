@@ -41,6 +41,7 @@ const app = express();
 app.set('trust proxy', 1); // Render está detrás de un proxy HTTPS.
 const apiRateLimit = createRateLimiter({ windowMs: 60_000, max: 300 });
 const authRateLimit = createRateLimiter({ windowMs: 15 * 60_000, max: 12 });
+const developerLoginRateLimit = createRateLimiter({ windowMs: 15 * 60_000, max: 5 });
 const friendRateLimit = createRateLimiter({ windowMs: 60_000, max: 30 });
 const clanRateLimit = createRateLimiter({ windowMs: 60_000, max: 15 });
 const saveRateLimit = createRateLimiter({ windowMs: 60_000, max: 90 });
@@ -429,6 +430,20 @@ async function sendWelcomeEmail(user) {
   });
 }
 
+// Excepción autorizada por Yumi solo para la web de pruebas. El Origin no es
+// autenticación por sí solo: el acceso desarrollador además exige la clave de
+// servidor y una cuenta de prueba existente permitida por id.
+const TEST_WEB_ORIGIN = 'https://dead-horizon-web-test.onrender.com';
+const DEVELOPER_ACCOUNT_IDS = new Set([11, 12]);
+const isTestWebOrigin = (req) => String(req.headers.origin || '') === TEST_WEB_ORIGIN;
+function developerKeyMatches(candidate) {
+  const configured = String(process.env.DH_DEVELOPER_LOGIN_KEY || '');
+  if (configured.length < 32) return false;
+  const expected = crypto.createHash('sha256').update(configured).digest();
+  const received = crypto.createHash('sha256').update(String(candidate || '')).digest();
+  return crypto.timingSafeEqual(expected, received);
+}
+
 // Registro con Gmail: crea la cuenta NO verificada y envía el correo
 app.post('/api/auth/register', authRateLimit, async (req, res) => {
   const body = req.body || {};
@@ -437,11 +452,16 @@ app.post('/api/auth/register', authRateLimit, async (req, res) => {
   const nick = String(body.username || '').trim();
   const password = String(body.password || '');
   const NAME_OK = /^[A-Za-z0-9_.-]{3,16}$/;
-  const EMAIL_OK = /^[a-z0-9._%+-]{6,64}@(gmail|googlemail)\.com$/;
+  const fromTestWeb = isTestWebOrigin(req);
+  const EMAIL_OK = fromTestWeb
+    ? /^(?:[a-z0-9._%+-]{6,64}@(gmail|googlemail)\.com|[a-z0-9._%+-]{3,64}@muse\.ai)$/
+    : /^[a-z0-9._%+-]{6,64}@(gmail|googlemail)\.com$/;
   if (!email || !handle || !nick || !password) {
-    return res.status(400).json({ error: 'Faltan campos: Gmail, User, Apodo y contraseña.' });
+    return res.status(400).json({ error: fromTestWeb ? 'Faltan campos: correo, User, Apodo y contraseña.' : 'Faltan campos: Gmail, User, Apodo y contraseña.' });
   }
-  if (!EMAIL_OK.test(email)) return res.status(400).json({ error: 'Escribe un Gmail válido.' });
+  if (!EMAIL_OK.test(email)) {
+    return res.status(400).json({ error: fromTestWeb ? 'Escribe un Gmail o un correo Muse válido.' : 'Escribe un Gmail válido.' });
+  }
   if (!NAME_OK.test(handle)) {
     return res.status(400).json({ error: 'El User debe tener de 3 a 16 caracteres (letras, números, _ . -).' });
   }
@@ -452,7 +472,6 @@ app.post('/api/auth/register', authRateLimit, async (req, res) => {
     return res.status(400).json({ error: 'La contraseña debe tener al menos 8 caracteres.' });
   }
   if (!requireDB(res)) return;
-  if (!MAIL_CONFIGURED) return res.status(503).json({ error: 'El servicio de correo no está configurado. No se puede verificar la cuenta ahora.' });
 
   try {
     const taken = await pool.query(
@@ -461,10 +480,11 @@ app.post('/api/auth/register', authRateLimit, async (req, res) => {
     );
     if (taken.rows.length) {
       const t = taken.rows[0];
-      const what = t.email && t.email.toLowerCase() === email ? 'Ese Gmail ya está registrado.' :
+      const what = t.email && t.email.toLowerCase() === email ? (fromTestWeb ? 'Ese correo ya está registrado.' : 'Ese Gmail ya está registrado.') :
         [t.handle, t.username].some((v) => v && v.toLowerCase() === handle.toLowerCase()) ? 'Ese User ya está en uso.' : 'Ese Apodo ya está en uso.';
       return res.status(409).json({ error: what + ' Elige otro.' });
     }
+    if (!MAIL_CONFIGURED) return res.status(503).json({ error: 'El servicio de correo no está configurado. No se puede verificar la cuenta ahora.' });
 
     const hash = await bcrypt.hash(password, 10);
     let pid = await newPlayerId();
@@ -497,7 +517,7 @@ app.post('/api/auth/register', authRateLimit, async (req, res) => {
     res.status(201).json({
       success: true,
       requiresVerification: true,
-      message: 'Cuenta creada. Revisa tu Gmail y verifica tu cuenta antes de iniciar sesión.'
+      message: fromTestWeb ? 'Cuenta creada. Revisa tu correo y verifica tu cuenta antes de iniciar sesión.' : 'Cuenta creada. Revisa tu Gmail y verifica tu cuenta antes de iniciar sesión.'
     });
   } catch (err) {
     console.error('Error registrando cuenta:', err.message);
@@ -565,6 +585,46 @@ app.post('/api/auth/login', authRateLimit, async (req, res) => {
     res.json({ success: true, token, user: { id: user.id, email: user.email, username: user.username, handle: user.handle, playerId: user.player_id || null } });
   } catch (err) {
     res.status(500).json({ error: 'Error en el servidor al iniciar sesión.' });
+  }
+});
+
+// Entrar como Desarrollador: solo web de pruebas, solo cuentas 11/12 y solo
+// con DH_DEVELOPER_LOGIN_KEY configurada en el servidor. Sin esa variable de
+// entorno (o si es corta) falla cerrado y no entra nadie.
+app.post('/api/auth/developer-login', developerLoginRateLimit, async (req, res) => {
+  if (!isTestWebOrigin(req)) {
+    return res.status(403).json({ error: 'Este acceso solo está disponible en la web de pruebas.' });
+  }
+  const configuredKey = String(process.env.DH_DEVELOPER_LOGIN_KEY || '');
+  if (configuredKey.length < 32) {
+    return res.status(503).json({ error: 'El acceso de desarrollador no está configurado en el servidor.' });
+  }
+  const body = req.body || {};
+  const ident = String(body.identifier || body.username || '').trim();
+  const password = String(body.password || '');
+  if (!ident || !password) return res.status(400).json({ error: 'Escribe tu usuario y la clave de desarrollador.' });
+  if (!developerKeyMatches(password)) {
+    return res.status(401).json({ error: 'Usuario o clave de desarrollador incorrectos.' });
+  }
+  if (!requireDB(res)) return;
+  try {
+    const user = await findAuthUser(pool, ident);
+    if (!user || !DEVELOPER_ACCOUNT_IDS.has(Number(user.id))) {
+      return res.status(401).json({ error: 'Usuario o clave de desarrollador incorrectos.' });
+    }
+    const restriction = restrictionLoginMessage(user);
+    if (restriction) return res.status(403).json({ error: restriction, accountRestricted: true });
+    if (!user.verified) {
+      return res.status(403).json({ error: 'La cuenta de desarrollador aún no está verificada.' });
+    }
+    const token = jwt.sign(
+      { id: user.id, email: user.email, username: user.username, handle: user.handle },
+      JWT_SECRET,
+      { expiresIn: '30d' }
+    );
+    return res.json({ success: true, token, user: { id: user.id, email: user.email, username: user.username, handle: user.handle, playerId: user.player_id || null } });
+  } catch (err) {
+    return res.status(500).json({ error: 'Error en el servidor al iniciar sesión.' });
   }
 });
 
